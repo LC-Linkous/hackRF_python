@@ -8,8 +8,8 @@
 #     1. Decode throughput (MB/s) -- pure CPU, no device. How fast the
 #        int8->complex64 path runs vs the ~40 MB/s the device maxes at.
 #     2. Sustained-rate drop test -- the important one. Capture at a target
-#        sample rate and report whether hackrf_transfer dropped samples
-#        (it warns on buffer overrun) and whether the consumer kept up.
+#        sample rate and report whether the board dropped samples (its
+#        overrun count, via buffer_stats) and whether the consumer kept up.
 #     3. Callback block cadence -- inter-block timing + jitter, the practical
 #        proxy for "latency floor is the pipe."
 #
@@ -24,7 +24,7 @@
 #
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
 import argparse
 import sys
@@ -56,17 +56,19 @@ def bench_drop_test(h, rate, seconds):
     # device settling) is a fixed ~1-2s cost. Dividing total samples by total
     # wall-clock makes a short capture look slow even when every sample
     # arrived. So we measure STEADY STATE: discard a warm-up window, then time
-    # only the samples after it. We also report whether the full requested
-    # count actually arrived (no real loss).
+    # only the samples after it, up to the LAST block received (stopping the
+    # clock after the stream closes would count the shutdown as streaming
+    # time and understate the rate). We also report whether the full
+    # requested count arrived, and the board's own overrun count.
     print(f"\n== 2. sustained drop test @ {rate/1e6:g} Msps for {seconds}s ==")
     n = int(rate * seconds)
     warmup_s = 1.5
     got = 0
     warm_got = 0
     warm_t0 = None
-    t_start = time.perf_counter()
+    t_start = last = time.perf_counter()
     try:
-        with h.capture_stream(100_000_000, rate) as stream:
+        with h.capture_stream(100_000_000, rate, buffer_stats=True) as stream:
             for iq in stream:
                 got += len(iq)
                 now = time.perf_counter()
@@ -75,13 +77,14 @@ def bench_drop_test(h, rate, seconds):
                     warm_got = 0
                 elif warm_t0 is not None:
                     warm_got += len(iq)
+                last = now
                 if got >= n:
                     break
     except Exception as e:
         print(f"   capture error: {e}", file=sys.stderr)
         return
     total_dt = time.perf_counter() - t_start
-    steady_dt = (time.perf_counter() - warm_t0) if warm_t0 else None
+    steady_dt = (last - warm_t0) if warm_t0 else None
 
     print(f"   received {got:,} of {n:,} requested ({100*got/n:.1f}%) "
           f"in {total_dt:.2f}s wall")
@@ -94,34 +97,23 @@ def bench_drop_test(h, rate, seconds):
         else:
             print("   -> steady rate below target; possible real limit here")
 
-    # Drop detection: authoritative hackrf_debug -S shortfall count + the
-    # hackrf_transfer 'overruns' count from stderr.
-    import re
-    err = "".join(getattr(h, "_err_chunks", []))
-    overruns = sum(int(m) for m in re.findall(r"(\d+)\s+overruns", err))
-    shortfall = None
-    try:
-        out, _, _ = h._run(["debug", "-S"], mode="blocking", text=True)
-        m = re.search(r"shortfall[^0-9]*(\d+)", out, re.I)
-        if m:
-            shortfall = int(m.group(1))
-    except Exception:
-        pass
-
+    # Drop detection: the board's own overrun count (hackrf_transfer -B), read
+    # once the stream has ended. None means this hackrf_transfer can't report
+    # it (tools older than 2022.09.1).
+    stats = h.last_transfer_stats or {}
+    overruns = stats.get("overruns")
     if got >= n * 0.999:
-        print("   note: ~100% of requested samples received -- no bulk loss")
-    if shortfall is not None:
-        if shortfall == 0:
-            print("   hackrf_debug -S: 0 shortfalls -- clean")
-        elif shortfall <= 3:
-            print(f"   hackrf_debug -S: {shortfall} shortfall(s) -- likely a "
-                  f"startup transient, not sustained loss")
-        else:
-            print(f"   ! hackrf_debug -S: {shortfall} shortfalls -- real "
-                  f"sustained drops at {rate/1e6:g} Msps on this machine")
-    elif overruns:
-        print(f"   hackrf_transfer reported {overruns} overruns")
-
+        print("   note: ~100% of requested samples received")
+    if overruns is None:
+        print("   overruns: unknown (hackrf-tools too old to report them)")
+    elif overruns == 0:
+        print("   overruns: 0 -- no samples lost on the board")
+    elif overruns <= 3:
+        print(f"   overruns: {overruns} -- likely a startup transient, "
+              f"not sustained loss")
+    else:
+        print(f"   ! overruns: {overruns} -- real sustained loss at "
+              f"{rate/1e6:g} Msps on this machine")
 
 def bench_callback_jitter(h, rate, seconds):
     # inter-block cadence + jitter -- the practical latency-floor proxy
