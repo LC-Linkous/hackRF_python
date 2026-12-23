@@ -911,6 +911,7 @@ hrf sweep --f-min 88M --f-max 108M -o fm.bin -B
 hrf monitor 98.1M 103.7M -d 10    # power over time via one sweep
 hrf scan 98.1M 433.92M -n 262144  # per-frequency capture power (dBFS)
 hrf scan 98.1M 433.92M --buffer-stats                 # ...and overruns per frequency
+hrf scan 1.575G --bias-tee --bw 1.75M                  # powered antenna, narrow filter
 
 # transmit (TX mode required)
 hrf mode tx

@@ -122,8 +122,16 @@ if HONOR_N and "-r" in sys.argv:
     sys.exit(0)
 
 if WRITE_SAMPLES is not None:
-    with open(sys.argv[sys.argv.index("-r") + 1], "wb") as fh:
-        fh.write(b"\\x01\\x02" * WRITE_SAMPLES)
+    # a fixed amount whatever -n says (a tool that stops early); "-r -" is
+    # stdout, as with the real tool
+    _target = sys.argv[sys.argv.index("-r") + 1]
+    if _target == "-":
+        _mv = memoryview(b"\\x01\\x02" * WRITE_SAMPLES)
+        while _mv:
+            _mv = _mv[os.write(sys.stdout.fileno(), _mv[:65536]):]
+    else:
+        with open(_target, "wb") as fh:
+            fh.write(b"\\x01\\x02" * WRITE_SAMPLES)
 
 if FLOW_THEN_STDERR:
     if os.name == "nt":

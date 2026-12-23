@@ -546,6 +546,65 @@ def test_rx_to_stdout_duration_becomes_sample_count(cli_env, working_transfer, c
     assert len(capsysbinary.readouterr().out) == 2 * 20000
 
 
+def test_rx_to_stdout_print_cmd(cli_env, working_transfer, capsys):
+    _run_cli(["rx", "-f", "100M", "-n", "5000", "-o", "-", "--print-cmd",
+              "--buffer-stats"])
+    argv = capsys.readouterr().out.split()
+    assert argv[argv.index("-r") + 1] == "-" and "-B" in argv
+
+
+class _ClosingReader:
+    # stands in for stdout whose reader leaves after the first write (| head)
+    def __init__(self):
+        self.writes = 0
+
+    def write(self, b):
+        self.writes += 1
+        if self.writes > 1:
+            raise BrokenPipeError
+        return len(b)
+
+    def flush(self):
+        pass
+
+
+def test_rx_to_stdout_reader_closing_early_is_not_a_loss(
+        cli_env, working_transfer, monkeypatch, capsys):
+    reader = _ClosingReader()
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=reader))
+    _run_cli(["rx", "-f", "100M", "-n", "200000", "-o", "-", "--strict"])
+    err = capsys.readouterr().err
+    assert "reader closed the pipe" in err and reader.writes == 2
+
+
+def test_rx_to_stdout_strict_catches_a_short_stream(cli_env, working_transfer, capsysbinary):
+    from hackrfpy.exceptions import HackRFDeviceError
+    working_transfer(honor_n=False, write_samples=1000)     # tool stops early
+    with pytest.raises(HackRFDeviceError, match="1000 of 5000 samples sent"):
+        _run_cli(["rx", "-f", "100M", "-n", "5000", "-o", "-", "--strict"])
+
+
+def test_scan_forwards_bias_tee_and_bandwidth(cli_env, working_transfer, tmp_path):
+    log = tmp_path / "argv.log"
+    working_transfer(argv_log=str(log))
+    _run_cli(["scan", "98.1M", "-n", "1000", "--bias-tee", "--bw", "1.75M"])
+    import ast
+    argv = ast.literal_eval(log.read_text().splitlines()[-1])
+    assert argv[argv.index("-p") + 1] == "1" and argv[argv.index("-b") + 1] == "1750000"
+
+
+def test_tools_dir_reaches_the_device(tmp_path, monkeypatch, capsys):
+    # end to end, without cli_env (which sets tools_dir itself)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("HACKRFPY_TOOLS_DIR", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    tools = tmp_path / "my tools"
+    tools.mkdir()
+    _write_tool(str(tools), "hackrf_info", emit=INFO_TEXT)
+    _run_cli(["--tools-dir", str(tools), "info", "--raw"])
+    assert "Found HackRF" in capsys.readouterr().out
+
+
 def test_tx_repeat_needs_a_bound(cli_env, tmp_path, capsys):
     src = tmp_path / "sig.iq"
     src.write_bytes(b"\x00\x01" * 16)

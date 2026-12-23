@@ -237,6 +237,7 @@ def _rx_to_stdout(h: HackRF, args: argparse.Namespace) -> None:
         return
     out = sys.stdout.buffer
     sent = 0
+    closed = False          # the reader closed the pipe: their choice, not a loss
     with h.capture_stream(args.frequency, args.sample_rate, num_samples=n,
                           lna=args.lna, vga=args.vga, amp=args.amp,
                           bias_tee=args.bias_tee, baseband_bw=args.baseband_bw,
@@ -252,6 +253,7 @@ def _rx_to_stdout(h: HackRF, args: argparse.Namespace) -> None:
             out.flush()
         except BrokenPipeError:
             # the reader went away (e.g. `| head -c`): normal for a pipe
+            closed = True
             try:
                 sys.stdout = open(os.devnull, "w")
             except OSError:
@@ -260,9 +262,11 @@ def _rx_to_stdout(h: HackRF, args: argparse.Namespace) -> None:
             pass
     if args.buffer_stats or args.strict:
         print(_loss_summary(h.last_transfer_stats), file=sys.stderr)
+        if closed:
+            print(f"reader closed the pipe after {sent} samples", file=sys.stderr)
     if args.strict:
         n_ovr = (h.last_transfer_stats or {}).get("overruns")
-        if n_ovr or (n is not None and sent < n):
+        if n_ovr or (n is not None and sent < n and not closed):
             from .exceptions import HackRFDeviceError
             raise HackRFDeviceError(f"{sent} of {n} samples sent, overruns: {n_ovr}")
 
@@ -397,6 +401,8 @@ class HackRFCLI:
         sp.add_argument("-l", "--lna", type=int, default=16)
         sp.add_argument("-g", "--vga", type=int, default=20)
         sp.add_argument("-a", "--amp", action="store_true")
+        sp.add_argument("--bias-tee", dest="bias_tee", action="store_true")
+        sp.add_argument("--bw", dest="baseband_bw", type=parse_freq)
         sp.add_argument("--force", action="store_true")
         sp.add_argument("-v", "--verbose", action="store_true")
         sp.add_argument("--serial", help="select a board by serial number")
@@ -647,13 +653,17 @@ class HackRFCLI:
                           f"{_loss_summary(h.last_transfer_stats)}")
                 h.scan_frequencies(list(args.freqs), args.sample_rate,
                                    args.num_samples, lna=args.lna, vga=args.vga,
-                                   amp=args.amp, on_capture=_show_scan,
+                                   amp=args.amp, bias_tee=args.bias_tee,
+                                   baseband_bw=args.baseband_bw,
+                                   on_capture=_show_scan,
                                    buffer_stats=args.buffer_stats,
                                    strict=args.strict)
                 return
             results = h.scan_frequencies(list(args.freqs), args.sample_rate,
                                          args.num_samples, lna=args.lna,
-                                         vga=args.vga, amp=args.amp)
+                                         vga=args.vga, amp=args.amp,
+                                         bias_tee=args.bias_tee,
+                                         baseband_bw=args.baseband_bw)
             for f in args.freqs:
                 iq = (results or {}).get(f)
                 if iq is None or not len(iq):
