@@ -125,7 +125,8 @@ def check(path: str, want_hash: bool) -> tuple[str, list[str]]:
         if clip > 1e-3:
             warn(f"{clip:.2%} of samples at full scale: the gain was too high")
         if rms < 2:
-            warn("very low level: mostly quantisation noise")
+            warn("low overall level (RMS under 2 counts): weak or narrowband "
+                 "signals may still be there, but the gain could go up")
     return status, notes
 
 
