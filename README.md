@@ -413,7 +413,26 @@ h.capture(433.92e6, 8e6, num_samples=2_000_000,
           out="capture.iq", lna=24, vga=20)
 ```
 
-This writes `capture.iq` (interleaved int8 I/Q) and `capture.sigmf-meta` (frequency, sample rate, gains, timestamp). The actual *snapped* gains are recorded, not the requested ones.
+This writes `capture.iq` (interleaved int8 I/Q) and `capture.sigmf-meta` (frequency, sample rate, gains, baseband filter, start time, board serial and firmware, tool versions, and a sha256 of the data). The actual *snapped* gains are recorded, not the requested ones. Pass `sigmf_extra={...}` to add your own keys. The sidecar contains your board's serial number; keep that in mind before publishing recordings.
+
+### Checking a Capture for Lost Samples
+
+If the computer doesn't read fast enough, the board's buffer fills and samples are lost. `buffer_stats=True` has the board count those *overruns*; `strict=True` turns them, or a file of the wrong length, into an error.
+
+```python
+h.capture(433.92e6, 20e6, num_samples=40_000_000, out="capture.iq",
+          buffer_stats=True)
+print(h.last_transfer_stats["overruns"])    # 0 = complete, None = unknown
+
+h.capture(433.92e6, 20e6, num_samples=40_000_000, out="capture.iq",
+          strict=True)                       # raises HackRFDeviceError instead
+
+with h.open_receiver(100e6, 8e6, buffer_stats=True) as rx:
+    iq = rx.read(1_000_000)
+print(rx.transfer_stats["overruns"])        # available once the stream ends
+```
+
+`None` means the count is **unknown**, not zero. That happens with `hackrf-tools` older than 2022.09.1, and on Windows with tools older than 2026.01 for streams or `duration=` captures under about a second (those tools end on the interrupt without printing their summary).
 
 ### In-Memory Capture (no file)
 
@@ -523,6 +542,10 @@ fs = meta["global"]["core:sample_rate"]
 fc = meta["captures"][0]["core:frequency"]
 ```
 
+### Diagnostics and Checking Tools
+
+`hackrfpy/tools/` holds receive-only scripts for checking a setup and reporting problems: a full diagnostics run that produces a bug-report zip, a sweep that finds the highest sample rate your computer keeps up with, a multi-hour soak test, a gain survey, a recording checker, and a standalone check for the Windows `hackrf_transfer` stdout bug. See `hackrfpy/tools/README.md`. When reporting a bug, attach the zip from `uv run python tools/hackrfpy_diagnostics.py`.
+
 ### Sample Data (no board required)
 
 Real recordings have been included under `examples/sample_data/` so the library basics can be tested without hardware. Each
@@ -573,8 +596,8 @@ The `HackRF` class is composed from mixins. Methods build a `hackrf-tools` comma
 ### Receive / Capture
 
 #### `capture`
-* **Builds:** `hackrf_transfer -r <file|-> -f <hz> -s <sps> -l <lna> -g <vga> -a <0|1> -b <bw> [-p 1] [-n <n>]`
-* **Signature:** `capture(freq, sample_rate, *, out="capture.iq", num_samples=None, duration=None, lna=16, vga=20, amp=False, bias_tee=False, baseband_bw=None, to_stdout=False, sigmf=True, segment_secs=None, print_cmd=False)`
+* **Builds:** `hackrf_transfer -r <file|-> -f <hz> -s <sps> -l <lna> -g <vga> -a <0|1> -b <bw> [-p 1] [-n <n>] [-B]`
+* **Signature:** `capture(freq, sample_rate, *, out="capture.iq", num_samples=None, duration=None, lna=16, vga=20, amp=False, bias_tee=False, baseband_bw=None, to_stdout=False, sigmf=True, segment_secs=None, print_cmd=False, buffer_stats=False, strict=False, sigmf_extra=None, sigmf_sha256=None)`
 * **Consumption mode is chosen by argument:**
     * `num_samples` → bounded, runs to completion (`blocking`)
     * `duration` → timed, stops after N seconds (`timed`)
@@ -583,9 +606,13 @@ The `HackRF` class is composed from mixins. Methods build a `hackrf-tools` comma
     * `segment_secs` → rolling files `out_000.iq`, `out_001.iq`, … (each a whole bounded capture; there is a short re-open gap between segments — they are not gapless)
 * **Aliases:** `rx`, `capture_samples`, `capture_seconds`
 * **Notes:** writes a SigMF sidecar by default (`sigmf=True`) for file captures; records snapped gains. Requires RX mode.
+    * A `num_samples` file is checked against its size on disk, and a mismatch warns.
+    * `buffer_stats=True` counts overruns into `last_transfer_stats`; `strict=True` (implies it) raises on overruns or a short `num_samples` file, keeping the file and sidecar. `strict` needs a capture that ends by itself.
+    * The sidecar hash is on by default except for segmented captures, where it would widen the gap between files; `sigmf_sha256=True/False` overrides.
+    * Board identity comes from one `hackrf_info` run after the capture (once per segmented run); `sigmf=False` skips it.
 
 #### `capture_array`
-* **Signature:** `capture_array(freq, sample_rate, num_samples, *, return_params=False, **kwargs)`
+* **Signature:** `capture_array(freq, sample_rate, num_samples, *, return_params=False, buffer_stats=False, strict=False, **kwargs)`
 * **Returns:** exactly `num_samples` as a `complex64` ndarray (or `(iq, params)` if `return_params=True`).
 * **Notes:** built on the `to_stdout` stream path; closes the child as soon as enough samples arrive. The scripting/DSP entry point.
 
@@ -604,7 +631,7 @@ The `HackRF` class is composed from mixins. Methods build a `hackrf-tools` comma
 * **Notes:** sequentially captures `num_samples` at each frequency, retuning between them. Makes multi-frequency capture one call. **Not gapless**! Each retune is a fresh `hackrf_transfer` with a short re-open (the binary can't retune mid-stream); pass `on_capture(freq, iq)` to process-and-discard instead of holding every array.
 
 #### `open_receiver`
-* **Signature:** `open_receiver(freq, sample_rate, *, lna=16, vga=20, amp=False, baseband_bw=None, read_samples=131072)`
+* **Signature:** `open_receiver(freq, sample_rate, *, lna=16, vga=20, amp=False, baseband_bw=None, read_samples=131072, buffer_stats=False)`
 * **Returns:** a `PersistentReceiver` (use as a context manager).
 * **Notes:** opens **one long-lived** `hackrf_transfer` you drain in segments, so you pay the ~startup cost **once** instead of per capture — the efficient path for collecting many segments over time. **Fixed-frequency by design** (the binary can't retune mid-stream); for multiple frequencies use `scan_frequencies` or `monitor_frequencies`. The receiver offers `read(n)` (exactly *n* `complex64`), `blocks()` (iterate raw decoded blocks), and `callback(on_block, max_samples=)`. The child is reaped on `__exit__` and registered on the atexit backstop. `read_samples` tunes the stdout read granularity (larger = higher sustained throughput).
 
@@ -764,6 +791,7 @@ The `confirm=True` requirement exists because flashing firmware is the single mo
 | `decode_iq(raw)` | bytes of interleaved int8 → normalized `complex64`. Drops a dangling odd byte rather than crashing. |
 | `load_iq(path, count=None, offset_samples=0)` | file → `complex64`; the file twin of `decode_iq`, with bounded/offset reads. Module-level, no device needed. |
 | `write_sigmf_meta(...)` / `read_sigmf_meta(path)` | write/read the `.sigmf-meta` sidecar. The reader accepts the `.iq` or `.sigmf-meta` path. |
+| `parse_transfer_stats(stderr_text)` | `hackrf_transfer` stderr → dict of overruns, per-second rows, end-of-run totals, stalls. Module-level. |
 | `parse_info(text)` (staticmethod) | `hackrf_info` text → dict. |
 | `parse_sweep_line(line)` (staticmethod) | one `hackrf_sweep` CSV row → dict, or `None`. |
 | `parse_freq(txt)` | `"433.92M"`, `"1.09G"`, `"2.5k"`, `"100MHz"`, or plain Hz → float Hz. Module-level. |
@@ -790,6 +818,7 @@ The key property: the **same physical signal reads the same `relative_power_db` 
 | `resolve(key)` | locate a `hackrf-tools` binary (handles Windows `.exe`/`.bat`/`.cmd` in `tools_dir`). |
 | `set_verbose` / `get_verbose` / `print_message` / `warn` | feedback. `warn` always goes to stderr; `print_message` is verbose-gated. |
 | `last_params` (attribute) | the snapped parameters from the most recent rx/tx/sweep call. |
+| `last_transfer_stats` (attribute) | counters from the most recent receive (see `parse_transfer_stats`), plus `samples_written` / `samples_requested` for file captures. Streams fill it in when they end, and only with `buffer_stats=True`. |
 
 
 ## Device Capability Coverage
@@ -905,6 +934,7 @@ A software-defined radio moves the radio's "knobs" (that is, functions for tunin
 * **Transmitting is regulated.** You are responsible for operating within the law and within your equipment's limits. The TX gate and gain ceiling are guardrails, not permission.
 * An interrupted capture can leave a partially written file; the library stops children with a clean interrupt (not a hard kill) specifically so recordings aren't truncated mid-sample-pair.
 * Tool version matters. Stdout streaming (`-r -`) and bounded sweeps (`sweep -N`) need reasonably modern `hackrf-tools`; `preflight`/`features` will warn on versions too old.
+* On Windows, `hackrf_transfer` writes its stdout stream (`-r -`) in text mode, which inserts a 0x0D before every 0x0A sample byte. hackrfpy detects and undoes this on every stream path, so you don't need to do anything; captures to a file were never affected.
 * On Windows, point `tools_dir` at your `hackrf-tools` folder if the binaries aren't on `PATH` — the library resolves the `.exe` names for you.
 
 

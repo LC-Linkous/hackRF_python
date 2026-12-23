@@ -10,7 +10,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Work on the current development branch. Entries move to a versioned section on
 release.
 
-### Added (toward 1.2.0 -- the hackrf-web 0.3 support release; all additive)
+### Added
+- Lost-sample reporting. `buffer_stats=True` on `capture()`, `capture_array()`
+  and `open_receiver()` (and everything that forwards to them) passes
+  `hackrf_transfer -B`, which has the board count overruns. Results are in
+  `HackRF.last_transfer_stats`, `PersistentReceiver.transfer_stats` after
+  `close()`, and `transfer_stats()` on an open-ended capture's handle. A
+  non-zero count warns. `None` means unknown, never zero.
+- `parse_transfer_stats(stderr_text)`, the parser behind it, as public API.
+- `strict=True` on `capture()` and `capture_array()`: raise
+  `HackRFDeviceError` on overruns or a short capture. The file and its sidecar
+  are kept. Implies `buffer_stats`.
+- SigMF sidecars now record the baseband filter bandwidth, board serial and
+  firmware, hackrf-tools and hackrfpy versions, a sha256 of the data
+  (`sigmf_sha256=False` to skip; off by default for segmented captures), and
+  the overrun count when it was requested. `capture(sigmf_extra={...})` adds
+  caller keys. Every non-core namespace used is declared in `core:extensions`.
+- `write_sigmf_meta(start_time=...)`.
+- `tools/`: receive-only scripts for checking real hardware:
+  `hackrfpy_diagnostics.py` (full check and bug-report zip),
+  `throughput_sweep.py`, `soak_test.py`, `gain_survey.py`,
+  `check_recording.py` and `verify_hackrf_stdout.py`. Tested against stub
+  binaries on every CI platform.
+- CI: a Linux job that builds the real `hackrf_transfer` from Great Scott
+  Gadgets' source (a current release and 2021.03.1) against a fake libhackrf
+  and runs hackrfpy against it (`tests/test_real_tool.py`). It covers the
+  tool's real shutdown, statistics and option handling, which the stubs only
+  imitate.
+- CI: a Windows job that runs the newline repair against the real C runtime's
+  text mode, and fails if that test is skipped rather than passed.
+
+### Changed
+- `capture()` runs `hackrf_info` once after a file capture to fill in the
+  board's identity. `sigmf=False` skips it.
+- `capture(num_samples=N)` compares the file with N and warns on a mismatch. A
+  full disk previously passed silently: `hackrf_transfer` exits 0.
+
+### Fixed
+- Corrupted samples from `capture_array()`, `capture_stream()`,
+  `capture_callback()`, `scan_frequencies()`, `capture(to_stdout=True)` and
+  `open_receiver()` on Windows. `hackrf_transfer` writes `-r -` in text mode
+  there, so every 0x0A byte arrives as 0x0D 0x0A and I and Q swap from that
+  point on. How often depends on signal strength, not sample rate. hackrfpy now
+  detects this in the stream and undoes it exactly; streams from a tool that
+  doesn't translate are left alone. A one-time warning says when it happens,
+  and `last_newline_repair` / `PersistentReceiver.newline_repair` report it.
+  File captures were never affected.
+- The first file of a segmented capture recorded the end of the capture as its
+  start time in the sidecar.
+- SigMF `core:datetime` is the start of the capture, not the time the sidecar
+  was written (after the end).
+- `PersistentReceiver.read()` no longer re-copies its whole buffer for every
+  chunk, and serves small reads from what it already holds. Previously each
+  call pulled at least one new chunk, so many small reads grew the internal
+  buffer without bound.
+
+## [1.2.0] - 2026-11-14
+
+The hackrf-web 0.3 support release; all additions are backward compatible.
+
+### Added
 - `encode_iq(iq) -> bytes` (module-level, also `HackRF.encode_iq`): the
   exact inverse of `decode_iq` / `load_iq`. Multiplies by 128, rounds to
   nearest, clips to int8, interleaves I,Q. `decode -> encode -> decode` is
@@ -432,6 +491,7 @@ Initial public release.
 - Validation layer with hard-range checks, gain snapping to real device steps,
   and a parameter readback (`last_params`) reflecting the values actually used.
 
-[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.1.0...HEAD
+[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.2.0...HEAD
+[1.2.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.1.0...V1.2.0
 [1.1.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.0.0...V1.1.0
 [1.0.0]: https://github.com/LC-Linkous/hackRF_python/releases/tag/V1.0.0
