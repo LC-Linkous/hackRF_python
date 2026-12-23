@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import weakref
+from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, Callable, Generator, Literal, Protocol
 
@@ -40,6 +41,7 @@ from . import constants as C
 from .exceptions import (
     HackRFValueError, HackRFModeError, HackRFDeviceError, HackRFEnvironmentError,
 )
+from .transfer_stats import longest_overrun, parse_transfer_stats
 from ._commands.info import InfoMixin
 from ._commands.capture import CaptureMixin
 from ._commands.transmit import TransmitMixin
@@ -331,6 +333,11 @@ class _Process:
         err = b"".join(self._err_chunks)
         return out, err, self._proc.returncode
 
+    def transfer_stats(self) -> dict[str, Any]:
+        """Return hackrf_transfer's parsed counters so far; final after stop()."""
+        # list() snapshots the sink: the drain thread may still be appending
+        return parse_transfer_stats(b"".join(list(self._err_chunks)))
+
     # ---- context manager (Tier A): guaranteed reap on block exit -----------
     def __enter__(self) -> _Process:
         return self
@@ -410,6 +417,19 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # first rx/tx/sweep call on this instance.
         self.last_params: dict[str, Any] | None = None
         self._probed: dict[str, Any] | None = None   # set by from_device()
+
+        # ---- transfer statistics ----
+        # parse_transfer_stats() output for the most recent receive, set when
+        # it ends and reset to None when the next one starts. File captures
+        # always fill it in; stream paths only with buffer_stats=True.
+        self.last_transfer_stats: dict[str, Any] | None = None
+        self._launched_at: datetime | None = None    # UTC, just before Popen
+        self._stats_probe: dict[str, bool] = {}      # tool path -> has -B
+        self._warned_no_stats = False
+        # {"translated", "bytes_removed"} for the most recent `-r -` stream
+        # (capture_array, capture_stream, capture(to_stdout=True), ...)
+        self.last_newline_repair: dict[str, Any] | None = None
+        self._warned_newlines = False
 
     def _record_params(self, **params: Any) -> dict[str, Any]:
         # Single place the mixins call to publish post-snap values. Returns the
@@ -662,6 +682,66 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         return path
 
     # =================================================================
+    # Transfer statistics (hackrf_transfer -B)
+    # =================================================================
+    def _stats_supported(self) -> bool:
+        # Does this hackrf_transfer know -B (2022.09.1 and later)? Asked up
+        # front via -h, which opens no device, because trying -B and watching
+        # for a failure does not work: hackrf_transfer answers an unknown
+        # option by printing its usage text to STDOUT and exiting 0. A file
+        # capture would look successful with no file written, and on the `-r -`
+        # paths the usage text would be decoded as IQ samples.
+        path = self.resolve("transfer")
+        if path not in self._stats_probe:
+            try:
+                r = subprocess.run([path, "-h"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, timeout=10)
+                self._stats_probe[path] = b"[-B]" in r.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                self._stats_probe[path] = False
+        if not self._stats_probe[path]:
+            self._warn_no_stats("this hackrf_transfer has no -B option "
+                                "(added in hackrf-tools 2022.09.1)")
+        return self._stats_probe[path]
+
+    def _warn_no_stats(self, why: str) -> None:
+        # once per instance: a scan of many short captures should not repeat it
+        if not self._warned_no_stats:
+            self._warned_no_stats = True
+            self.warn(f"overrun count unavailable: {why}. Lost samples cannot "
+                      f"be detected; overruns is reported as None.")
+
+    def _record_transfer_stats(self, text: str, *,
+                               expected: bool) -> None:
+        # expected: -B was on the command line, so a count should be there.
+        stats = parse_transfer_stats(text)
+        self.last_transfer_stats = stats
+        if expected and stats["overruns"]:
+            self.warn(f"{stats['overruns']} overrun(s), longest "
+                      f"{longest_overrun(stats)} bytes: the board lost samples "
+                      f"because the host did not read in time.")
+        elif expected and stats["overruns"] is None and not _is_busy(text):
+            self._warn_no_stats("hackrf_transfer printed no buffer statistics "
+                                "for this run")
+
+    def _newline_detected(self, repair: Any) -> None:
+        if not self._warned_newlines:
+            self._warned_newlines = True
+            self.warn("hackrf_transfer is writing its sample stream in text "
+                      "mode (every 0x0A byte became 0x0D 0x0A, which swaps I "
+                      "and Q). hackrfpy is undoing it. Captures to a file are "
+                      "not affected.")
+
+    def _reset_transfer(self) -> None:
+        # so a caller can never read the previous run's counters or start time
+        self.last_transfer_stats = None
+        self._launched_at = None
+
+    def _launch_time(self) -> datetime | None:
+        return self._launched_at
+
+    # =================================================================
     # Capability probe
     # =================================================================
     @classmethod
@@ -710,7 +790,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
     def _run(self, argv: list[Any], *, mode: str = "blocking",
              duration: float | None = None, text: bool = False,
              check: bool = True, print_cmd: bool = False, kind: str = "rx",
-             read_samples: int = 65536) -> Any:
+             read_samples: int = 65536,
+             on_stderr: Callable[[str], None] | None = None) -> Any:
         # argv: full command list whose [0] is a TOOLS key, e.g.
         #       ["transfer", "-r", "out.iq", ...]; resolved to a real path here.
         #
@@ -725,6 +806,11 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # print_cmd: if True, print the resolved command and DO NOT run it
         #            (the --print-cmd / dry-run feature). Returns None so a
         #            dry run is never mistaken for a result tuple / handle.
+        #
+        # on_stderr: called with the child's stderr text once it has exited,
+        #            before any error is raised (once per busy retry, so the
+        #            last call wins). Not used by "handle", whose caller owns
+        #            the output.
         resolved = [self.resolve(argv[0])] + [str(a) for a in argv[1:]]
         if self.serial and argv[0] in C.TOOLS_WITH_SERIAL:
             resolved[1:1] = ["-d", str(self.serial)]
@@ -736,7 +822,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         self.print_message("[*] exec: " + " ".join(resolved))
 
         if mode == "stream":
-            return self._stream(resolved, text=text, read_samples=read_samples)
+            return self._stream(resolved, text=text, read_samples=read_samples,
+                                on_stderr=on_stderr)
         if mode == "handle":
             # Tier C (OS dead-man): same gate as the atexit registry below.
             protected = kind == "tx" or self.backstop_rx
@@ -758,6 +845,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
         for _busy_attempt in range(max(0, int(self.busy_retries)) + 1):
             out, err, rc = self._run_once(resolved, mode, duration, text)
+            if on_stderr is not None:
+                on_stderr(self._text_of(err))
             blob = self._text_of(err) + self._text_of(out)
             if rc in (0, None) or not _is_busy(blob):
                 break
@@ -792,6 +881,7 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
     def _run_once(self, resolved: list[Any], mode: str,
                   duration: float | None, text: bool) -> tuple[Any, Any, Any]:
+        self._launched_at = datetime.now(timezone.utc)
         proc = subprocess.Popen(resolved, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=text,
                                 creationflags=_CREATION_FLAGS)
@@ -826,7 +916,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
             return proc.communicate()
 
     def _stream(self, resolved: list[str], text: bool = False,
-                read_samples: int = 65536) -> Generator[Any, None, None]:
+                read_samples: int = 65536,
+                on_stderr: Callable[[str], None] | None = None
+                ) -> Generator[Any, None, None]:
         # Device-busy retry, stream flavor: if the child dies with the
         # hackrf_open busy signature BEFORE anything was yielded, respawn
         # with backoff (same policy as _run). Once data has flowed, a busy
@@ -834,7 +926,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         for _busy_attempt in range(max(0, int(self.busy_retries)) + 1):
             yielded = False
             try:
-                for item in self._stream_once(resolved, text, read_samples):
+                for item in self._stream_once(resolved, text, read_samples,
+                                              on_stderr):
                     yielded = True
                     yield item
                 return
@@ -849,7 +942,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                 time.sleep(delay)
 
     def _stream_once(self, resolved: list[str], text: bool = False,
-                     read_samples: int = 65536) -> Generator[Any, None, None]:
+                     read_samples: int = 65536,
+                     on_stderr: Callable[[str], None] | None = None
+                     ) -> Generator[Any, None, None]:
         # Generator twin of _run. Launch, yield stdout as it arrives, clean up
         # on the caller breaking out (GeneratorExit) so we never leave a
         # transmitting/receiving process orphaned.
@@ -906,7 +1001,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                     yield chunk
             broke_out = False  # natural EOF, not a caller break
         finally:
-            if proc.poll() is None:
+            if proc.poll() is None and on_stderr is not None:
+                self._interrupt_and_drain(proc, stdout)
+            elif proc.poll() is None:
                 _interrupt(proc)
                 # brief window with the pipe OPEN: a well-behaved child's
                 # SIGINT handler runs (flush, marker, clean close) and it
@@ -941,6 +1038,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+            if on_stderr is not None:
+                t.join(timeout=2.0)
+                on_stderr("".join(self._text_of(d) for d in list(err_tail)))
         if not broke_out and proc.returncode not in (0, None):
             t.join(timeout=2.0)   # let the drain finish before reading it
             err = (b"" if not text else "").join(err_tail)
@@ -949,6 +1049,39 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
             raise HackRFDeviceError(
                 f"{os.path.basename(resolved[0])} exited "
                 f"{proc.returncode}: {err.strip()}")
+
+    @staticmethod
+    def _interrupt_and_drain(proc: subprocess.Popen[Any], stdout: Any,
+                             grace: float = 3.0) -> None:
+        # Stream teardown for when the end-of-run summary is wanted.
+        #
+        # hackrf_transfer prints it after hackrf_stop_rx(), which waits for the
+        # USB callback, which is inside fwrite() to our pipe. If we interrupt
+        # and stop reading, the pipe fills, the callback never returns, and the
+        # normal teardown then closes the pipe, which kills the child by
+        # SIGPIPE before it prints. So keep reading (and discarding) until it
+        # exits. The pipe is deliberately NOT closed if that times out: close()
+        # would block on the lock the reader holds, and a pipe that is being
+        # read cannot freeze the child in write() anyway.
+        def _discard() -> None:
+            try:
+                while stdout.read(65536):
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=_discard, daemon=True).start()
+        _interrupt(proc)
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
     # =================================================================
     # Shared helpers used by mixins

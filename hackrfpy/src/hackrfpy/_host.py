@@ -25,7 +25,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from datetime import datetime
+from typing import Any, Callable, Protocol
 
 import numpy as np
 
@@ -38,11 +39,20 @@ class HostOps(Protocol):
     verboseEnabled: bool
     allow_out_of_spec: bool
     last_params: dict[str, Any] | None
+    last_transfer_stats: dict[str, Any] | None
 
     # ---- the single device-I/O choke point ---------------------------------
     def _run(self, argv: list[Any], *, mode: str = ..., duration: float | None = ...,
              text: bool = ..., check: bool = ..., print_cmd: bool = ...,
-             kind: str = ..., read_samples: int = ...) -> Any: ...
+             kind: str = ..., read_samples: int = ...,
+             on_stderr: Callable[[str], None] | None = ...) -> Any: ...
+    def _stats_supported(self) -> bool: ...
+    def _record_transfer_stats(self, text: str, *,
+                               expected: bool) -> None: ...
+    def _reset_transfer(self) -> None: ...
+    def _newline_detected(self, repair: Any) -> None: ...
+    last_newline_repair: dict[str, Any] | None
+    def _launch_time(self) -> datetime | None: ...
 
     def resolve(self, key: str) -> str: ...
 
@@ -72,6 +82,9 @@ class HostOps(Protocol):
     # explicit rather than an implicit assumption about composition order.
     @staticmethod
     def parse_info(text: str) -> dict[str, Any]: ...
+
+    # CaptureMixin reads board identity for the SigMF sidecar.
+    def detect(self) -> dict[str, Any]: ...
 
     # ---- data --------------------------------------------------------------
     def decode_iq(self, raw: bytes) -> np.ndarray: ...

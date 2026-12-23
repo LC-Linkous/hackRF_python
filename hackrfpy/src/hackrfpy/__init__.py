@@ -5,6 +5,7 @@
 ##--------------------------------------------------------------------\
 from .core import HackRF, load_iq, encode_iq, parse_freq
 from .sigmf import write_sigmf_meta, read_sigmf_meta
+from .transfer_stats import parse_transfer_stats
 from .exceptions import (
     HackRFError, HackRFValueError, HackRFModeError,
     HackRFDeviceError, HackRFEnvironmentError,
@@ -19,7 +20,7 @@ except PackageNotFoundError:                     # running from a checkout
 
 __all__ = [
     "HackRF", "load_iq", "encode_iq", "parse_freq", "constants", "__version__",
-    "write_sigmf_meta", "read_sigmf_meta",
+    "write_sigmf_meta", "read_sigmf_meta", "parse_transfer_stats",
     "HackRFError", "HackRFValueError", "HackRFModeError",
     "HackRFDeviceError", "HackRFEnvironmentError",
 ]

@@ -21,13 +21,17 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Generator
 
 import numpy as np
 
 from .. import constants as C
 from .._host import HostOps
-from ..sigmf import write_sigmf_meta
+from ..exceptions import HackRFDeviceError, HackRFError, HackRFValueError
+from ..sigmf import file_sha256, write_sigmf_meta
+from ..transfer_stats import longest_overrun
+from .._newlines import NewlineRepair, repaired
 
 if TYPE_CHECKING:
     from .._receiver import PersistentReceiver
@@ -35,13 +39,18 @@ if TYPE_CHECKING:
 
 
 class CaptureMixin(HostOps):
+    last_newline_repair: dict[str, Any] | None
+
     def capture(self, freq: float, sample_rate: float, *,
                 out: str = "capture.iq", num_samples: int | None = None,
                 duration: float | None = None, lna: int = 16, vga: int = 20,
                 amp: bool = False, bias_tee: bool = False,
                 baseband_bw: float | None = None, to_stdout: bool = False,
                 sigmf: bool = True, segment_secs: float | None = None,
-                print_cmd: bool = False) -> Any:
+                print_cmd: bool = False, buffer_stats: bool = False,
+                strict: bool = False,
+                sigmf_extra: dict[str, Any] | None = None,
+                sigmf_sha256: bool | None = None) -> Any:
         """Receive IQ at freq/sample_rate into a file (with SigMF sidecar).
 
         Bound with num_samples or duration, or neither for an open-ended handle
@@ -49,7 +58,33 @@ class CaptureMixin(HostOps):
         across numbered files (whole files, short re-open gap between them; use
         open_receiver for gapless). to_stdout=True streams decoded blocks
         instead of writing a file.
+
+        A num_samples capture is checked against the size of the file it wrote;
+        a mismatch warns. Counters from the run are left in
+        last_transfer_stats, including samples_written for file captures.
+
+        buffer_stats: have the board count overruns (samples it lost because
+            the host did not read in time). Read
+            last_transfer_stats["overruns"]; None means unknown, not zero.
+            Streams report it once they end.
+        strict: raise HackRFDeviceError on overruns or on a short num_samples
+            file. Turns on buffer_stats. The file and sidecar are kept. Needs a
+            capture that ends by itself, so not to_stdout or open-ended.
+        sigmf_extra: extra keys for the sidecar's global object.
+        sigmf_sha256: hash the data file into the sidecar. Default: yes, except
+            for segmented captures, where it would widen the gap between files.
+
+        The default gains (16/20) are conservative; constants.RECOMMENDED_LNA
+        and RECOMMENDED_VGA suit a typical antenna better.
         """
+        if strict and (to_stdout or (num_samples is None and duration is None
+                                     and not segment_secs)):
+            raise HackRFValueError(
+                "strict needs a file capture that ends by itself (num_samples, "
+                "duration or segment_secs), or capture_array. For a stream, "
+                "pass buffer_stats=True and check last_transfer_stats after "
+                "it ends.")
+        buffer_stats = buffer_stats or strict
         self.require_mode(C.MODE_RX)
         freq, sample_rate, lna, vga = self.validate_rx(freq, sample_rate, lna, vga)
         bw = self._auto_baseband(sample_rate, baseband_bw)
@@ -57,15 +92,25 @@ class CaptureMixin(HostOps):
                             vga=vga, amp=amp, baseband_bw=bw, mode="rx")
         self.print_message(f"[*] mode: {self.mode}")
 
+        # -B only if the tool knows it: an unknown option is not a clean
+        # failure there (see _stats_supported). A dry run executes nothing, the
+        # probe included, so it shows the flag as asked for.
+        use_b = buffer_stats and (print_cmd or self._stats_supported())
+        self._reset_transfer()
+
         # segmented capture is its own lifecycle path
         if segment_secs:
             return self._capture_segmented(
                 freq, sample_rate, out, segment_secs, lna, vga, amp,
-                bias_tee, bw, sigmf, print_cmd)
+                bias_tee, bw, sigmf, print_cmd, use_b, strict,
+                sigmf_extra, bool(sigmf_sha256))
 
         target = "-" if to_stdout else out
         argv = self._rx_argv(freq, sample_rate, target, lna, vga, amp,
-                             bias_tee, bw, num_samples)
+                             bias_tee, bw, num_samples, use_b)
+
+        def on_stderr(text: str) -> None:
+            self._record_transfer_stats(text, expected=use_b)
 
         if to_stdout:
             if print_cmd:
@@ -79,7 +124,12 @@ class CaptureMixin(HostOps):
             # the caller breaks out of the loop.
             def _gen() -> Generator[np.ndarray, None, None]:   # decoded, not raw
                 tail = b""
-                inner = self._run(argv, mode="stream")
+                fix = NewlineRepair()
+                self.last_newline_repair = fix.report()
+                inner = repaired(self._run(argv, mode="stream",
+                                           on_stderr=(on_stderr if buffer_stats
+                                                      else None)),
+                                 fix, self._newline_detected)
                 try:
                     for chunk in inner:
                         buf = tail + chunk
@@ -89,6 +139,7 @@ class CaptureMixin(HostOps):
                             yield self.decode_iq(buf)
                 finally:
                     inner.close()
+                    self.last_newline_repair = fix.report()
             return _gen()
 
         # file path: estimate + guard disk before committing
@@ -99,11 +150,13 @@ class CaptureMixin(HostOps):
                 f"[*] ~{(est['total_bytes'] or 0)/1e6:.1f} MB, "
                 f"{est['bytes_per_sec']/1e6:.1f} MB/s")
 
+        started = datetime.now(timezone.utc)
         if duration is not None:
             res = self._run(argv, mode="timed", duration=duration,
-                            print_cmd=print_cmd)
+                            print_cmd=print_cmd, on_stderr=on_stderr)
         elif num_samples is not None:
-            res = self._run(argv, mode="blocking", print_cmd=print_cmd)
+            res = self._run(argv, mode="blocking", print_cmd=print_cmd,
+                            on_stderr=on_stderr)
         else:
             # open-ended: hand back a controller; caller .stop()s it
             if print_cmd:
@@ -111,9 +164,17 @@ class CaptureMixin(HostOps):
                 return None
             return self._run(argv, mode="handle")
 
-        if sigmf and not print_cmd:
-            write_sigmf_meta(out, freq, sample_rate, lna=lna, vga=vga,
-                             amp=amp, datatype="ci8")
+        if not print_cmd:
+            # duration ends on our clock, so only num_samples has a target
+            want = int(num_samples) if (num_samples is not None
+                                        and duration is None) else None
+            launched = self._launch_time() or started   # before hackrf_info
+            self._finish_file(
+                out, freq, sample_rate, lna, vga, amp, bw, use_b=use_b,
+                strict=strict, samples_requested=want,
+                started=launched, sigmf=sigmf,
+                sha256=sigmf_sha256 is not False, extra=sigmf_extra,
+                board=self._board_facts() if sigmf else {})
         return res
 
     # ---- aliases ----
@@ -164,11 +225,15 @@ class CaptureMixin(HostOps):
 
     # ---- in-memory + context-managed entry points ----
     def capture_array(self, freq: float, sample_rate: float, num_samples: int,
-                      *, return_params: bool = False, **k: Any) -> Any:
+                      *, return_params: bool = False,
+                      buffer_stats: bool = False, strict: bool = False,
+                      **k: Any) -> Any:
         """Return exactly num_samples complex64 samples in RAM, no file.
 
         The scripting entry point. return_params=True also returns the
-        validated parameters actually used.
+        validated parameters actually used. buffer_stats=True leaves the run's
+        counters in last_transfer_stats. strict=True (implies buffer_stats)
+        raises HackRFDeviceError on overruns, or if the stream ended early.
         """
         # Scripting entry point: return EXACTLY num_samples complex64 samples
         # in RAM, no file. Built on the stdout-stream path so it shares the
@@ -178,13 +243,12 @@ class CaptureMixin(HostOps):
         # return_params=True -> (iq, params) where params is the snapped
         # last_params dict; default False keeps the bare-ndarray return so the
         # common case is unchanged.
-        import numpy as np
         if num_samples is None or num_samples <= 0:
-            from ..exceptions import HackRFValueError
             raise HackRFValueError("capture_array needs a positive num_samples")
         k.pop("to_stdout", None)
         k.pop("out", None)
-        gen = self.capture(freq, sample_rate, to_stdout=True, **k)
+        gen = self.capture(freq, sample_rate, to_stdout=True,
+                           buffer_stats=buffer_stats or strict, **k)
         if gen is None:                       # print_cmd dry run
             return None
         blocks, have = [], 0
@@ -198,6 +262,13 @@ class CaptureMixin(HostOps):
             gen.close()                       # reap the child deterministically
         iq = (np.empty(0, dtype=np.complex64) if not blocks
               else np.concatenate(blocks)[:num_samples])
+        if strict:
+            problems = self._overrun_problem()
+            if len(iq) < num_samples:
+                problems.append(f"stream ended after {len(iq)} of "
+                                f"{int(num_samples)} samples")
+            if problems:
+                raise HackRFDeviceError("capture_array: " + "; ".join(problems))
         if return_params:
             return iq, self.last_params
         return iq
@@ -205,12 +276,18 @@ class CaptureMixin(HostOps):
     def open_receiver(self, freq: float, sample_rate: float, *, lna: int = 16,
                       vga: int = 20, amp: bool = False,
                       baseband_bw: float | None = None,
-                      read_samples: int = 131072) -> PersistentReceiver:
+                      read_samples: int = 131072,
+                      buffer_stats: bool = False) -> PersistentReceiver:
         """Open a long-lived receive stream; returns a PersistentReceiver.
 
         One hackrf_transfer process serves many .read(n) calls: consecutive
         reads are gapless (contrast capture(segment_secs=...)). Use as a context
         manager to guarantee the child is reaped.
+
+        buffer_stats=True has the board count overruns; read
+        receiver.transfer_stats after close(). Pausing too long between reads
+        is itself a cause of overruns: the samples after the pause are then not
+        contiguous with those before it.
         """
         # Open a PERSISTENT fixed-frequency receiver: one long-lived
         # hackrf_transfer you drain in segments over time, so you don't pay the
@@ -228,7 +305,8 @@ class CaptureMixin(HostOps):
         from .._receiver import PersistentReceiver
         return PersistentReceiver(self, freq, sample_rate, lna=lna, vga=vga,
                                   amp=amp, baseband_bw=baseband_bw,
-                                  read_samples=read_samples)
+                                  read_samples=read_samples,
+                                  buffer_stats=buffer_stats)
 
     def capture_stream(self, freq: float, sample_rate: float,
                        **k: Any) -> StreamCtx:
@@ -289,7 +367,8 @@ class CaptureMixin(HostOps):
     # ---- internals ----
     def _rx_argv(self, freq: float, sample_rate: float, target: str, lna: int,
                  vga: int, amp: bool, bias_tee: bool, bw: float,
-                 num_samples: int | None) -> list[Any]:
+                 num_samples: int | None,
+                 buffer_stats: bool = False) -> list[Any]:
         argv = ["transfer", "-r", target,
                 "-f", int(freq), "-s", int(sample_rate),
                 "-l", lna, "-g", vga,
@@ -299,19 +378,101 @@ class CaptureMixin(HostOps):
             argv += ["-p", 1]
         if num_samples is not None:
             argv += ["-n", int(num_samples)]
+        if buffer_stats:
+            argv += ["-B"]
         return argv
+
+    def _overrun_problem(self) -> list[str]:
+        stats = self.last_transfer_stats
+        n = stats["overruns"] if stats else None
+        return [f"{n} overrun(s), samples were lost"] if n else []
+
+    def _board_facts(self) -> dict[str, Any]:
+        # Identity for the sidecar, read with hackrf_info AFTER the capture so
+        # it cannot delay the start. Asked every time rather than cached: a
+        # long-lived instance can outlive a board swap, and a wrong serial is
+        # worse than none. Anything unknown is left out.
+        try:
+            det = self.detect()
+        except (HackRFError, OSError):
+            return {}
+        facts = {"hackrf:tools_version": det.get("tools_version")}
+        boards = det.get("boards") or []
+        if self.serial:
+            boards = [b for b in boards
+                      if (b.get("serial") or "").endswith(str(self.serial))]
+        if len(boards) == 1:             # otherwise we can't tell which it was
+            facts["hackrf:serial"] = boards[0].get("serial")
+            facts["hackrf:firmware"] = boards[0].get("firmware")
+        return {k: v for k, v in facts.items() if v}
+
+    def _finish_file(self, path: str, freq: float, sample_rate: float,
+                     lna: int, vga: int, amp: bool, bw: float, *,
+                     use_b: bool, strict: bool, samples_requested: int | None,
+                     started: datetime, sigmf: bool, sha256: bool,
+                     extra: dict[str, Any] | None,
+                     board: dict[str, Any]) -> None:
+        # After a file capture: length check, sidecar, then strict. The sidecar
+        # comes before any raise so a rejected capture still says why.
+        #
+        # Only regular files have a meaningful size ("-", /dev/null, NUL don't);
+        # a file that is missing altogether counts as zero samples.
+        is_file = os.path.isfile(path)
+        written = None
+        if is_file:
+            written = os.path.getsize(path) // C.BYTES_PER_SAMPLE
+        elif path != "-" and not os.path.exists(path):
+            written = 0
+        stats = self.last_transfer_stats
+        if stats is not None:
+            stats["samples_written"] = written
+            stats["samples_requested"] = samples_requested
+
+        problems = self._overrun_problem()
+        if (samples_requested is not None and written is not None
+                and written != samples_requested):
+            msg = (f"{path} holds {written} samples, "
+                   f"{samples_requested} were requested")
+            self.warn(msg)
+            problems.append(msg)
+
+        if sigmf:
+            from .. import __version__
+            facts: dict[str, Any] = {
+                "hackrf:baseband_filter_bw_hz": int(bw), **board,
+                "hackrfpy:version": __version__}
+            if use_b and stats is not None:
+                facts["hackrf:overruns"] = stats["overruns"]   # null = unknown
+                facts["hackrf:longest_overrun_bytes"] = longest_overrun(stats)
+            if samples_requested is not None:
+                facts["hackrfpy:samples_requested"] = samples_requested
+            if sha256 and is_file:
+                facts["hackrfpy:sha256"] = file_sha256(path)
+            write_sigmf_meta(path, freq, sample_rate, lna=lna, vga=vga,
+                             amp=amp, datatype="ci8", start_time=started,
+                             extra={**facts, **(extra or {})})
+        if strict and problems:
+            raise HackRFDeviceError("capture failed strict checks: "
+                                    + "; ".join(problems))
 
     def _capture_segmented(self, freq: float, sample_rate: float, out: str,
                            segment_secs: float, lna: int, vga: int, amp: bool,
                            bias_tee: bool, bw: float, sigmf: bool,
-                           print_cmd: bool) -> list[str]:
+                           print_cmd: bool, use_b: bool, strict: bool,
+                           extra: dict[str, Any] | None,
+                           sha256: bool) -> list[str]:
         # Rolling files out_000.iq, out_001.iq, ... each `segment_secs` long.
         # Each segment is a bounded blocking capture, so files are whole.
         base, ext = os.path.splitext(out)
         ext = ext or ".iq"
         n_per = int(sample_rate * segment_secs)
         idx = 0
+
+        def on_stderr(text: str) -> None:
+            self._record_transfer_stats(text, expected=use_b)
+
         results = []
+        board: dict[str, Any] | None = None
         self.print_message(f"[*] segmented capture: {segment_secs}s per file")
         # Honest note: each segment is a fresh hackrf_transfer spawn (device
         # open + retune), so there is a short GAP (~hundreds of ms) of missing
@@ -329,11 +490,20 @@ class CaptureMixin(HostOps):
                                           path=os.path.dirname(out) or ".")
                 seg = f"{base}_{idx:03d}{ext}"
                 argv = self._rx_argv(freq, sample_rate, seg, lna, vga, amp,
-                                     bias_tee, bw, n_per)
-                self._run(argv, mode="blocking", print_cmd=print_cmd)
-                if sigmf and not print_cmd:
-                    write_sigmf_meta(seg, freq, sample_rate, lna=lna, vga=vga,
-                                     amp=amp, datatype="ci8")
+                                     bias_tee, bw, n_per, use_b)
+                self._reset_transfer()
+                started = datetime.now(timezone.utc)
+                self._run(argv, mode="blocking", print_cmd=print_cmd,
+                          on_stderr=on_stderr)
+                # read now: the hackrf_info run below sets a new launch time
+                launched = self._launch_time() or started
+                if not print_cmd:
+                    if board is None:    # once: hackrf_info widens the gap
+                        board = self._board_facts() if sigmf else {}
+                    self._finish_file(
+                        seg, freq, sample_rate, lna, vga, amp, bw, use_b=use_b,
+                        strict=strict, samples_requested=None,
+                        started=launched, sigmf=sigmf, sha256=sha256, extra=extra, board=board)
                 results.append(seg)
                 idx += 1
                 if print_cmd:

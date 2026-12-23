@@ -55,7 +55,8 @@ class PersistentReceiver:
     def __init__(self, hackrf: HostOps, freq: float, sample_rate: float, *,
                  lna: int = 16, vga: int = 20, amp: bool = False,
                  baseband_bw: float | None = None,
-                 read_samples: int = 131072) -> None:
+                 read_samples: int = 131072,
+                 buffer_stats: bool = False) -> None:
         self._h = hackrf
         self.freq = freq
         self.sample_rate = sample_rate
@@ -68,6 +69,14 @@ class PersistentReceiver:
         self._carry = b""           # leftover bytes between reads (odd splits)
         self._closed = False
         self.total_samples = 0      # cumulative samples served
+        self.buffer_stats = buffer_stats
+        # parse_transfer_stats() output, filled in when the stream ends (so
+        # normally after close()); stays None without buffer_stats=True
+        self.transfer_stats: dict[str, Any] | None = None
+        self._uses_b = False
+        # {"translated", "bytes_removed"}: see hackrfpy._newlines
+        self.newline_repair: dict[str, Any] | None = None
+        self._fix: Any = None
 
     # ---- lifecycle ---------------------------------------------------------
     def _ensure_open(self) -> Generator[bytes, None, None]:
@@ -91,8 +100,20 @@ class PersistentReceiver:
                          amp=amp, baseband_bw=bw, mode="rx")
         argv = ["transfer", "-r", "-", "-f", int(freq), "-s", int(sample_rate),
                 "-l", lna, "-g", vga, "-a", 1 if amp else 0, "-b", int(bw)]
+        h._reset_transfer()
+        on_stderr = None
+        if self.buffer_stats:
+            on_stderr = self._on_stderr     # even without -B: overruns=None
+            if h._stats_supported():
+                argv.append("-B")
+                self._uses_b = True
         # one long-lived stream; large read granularity for sustained rate
-        self._gen = h._run(argv, mode="stream", read_samples=self.read_samples)
+        from ._newlines import NewlineRepair, repaired
+        self._fix = NewlineRepair()
+        self._gen = repaired(h._run(argv, mode="stream",
+                                    read_samples=self.read_samples,
+                                    on_stderr=on_stderr),
+                             self._fix, h._newline_detected)
         # register on the live backstop so a dying script reaps it
         from .core import _LIVE
         try:
@@ -100,6 +121,10 @@ class PersistentReceiver:
         except Exception:
             pass
         return self._gen
+
+    def _on_stderr(self, text: str) -> None:
+        self._h._record_transfer_stats(text, expected=self._uses_b)
+        self.transfer_stats = self._h.last_transfer_stats
 
     def __enter__(self) -> PersistentReceiver:
         self._ensure_open()
@@ -119,6 +144,8 @@ class PersistentReceiver:
         if self._gen is not None:
             try:
                 self._gen.close()       # interrupts + reaps the child
+                if self._fix is not None:
+                    self.newline_repair = self._fix.report()
             except Exception:
                 pass
             self._gen = None
@@ -155,11 +182,19 @@ class PersistentReceiver:
         # process is launched -- this is the whole point.
         gen = self._ensure_open()
         need_bytes = int(n_samples) * 2          # 2 int8 per complex sample
-        buf = self._carry
-        for chunk in gen:
-            buf += chunk
-            if len(buf) >= need_bytes:
+        # Collect chunks and join once: `bytes += chunk` copies everything read
+        # so far on every append. Checking the carry first also means a small
+        # read is served from it, instead of pulling another whole chunk each
+        # time and growing the carry without bound.
+        parts = [self._carry]
+        have = len(self._carry)
+        while have < need_bytes:
+            chunk = next(gen, None)
+            if chunk is None:
                 break
+            parts.append(chunk)
+            have += len(chunk)
+        buf = b"".join(parts)
         take = buf[:need_bytes]
         self._carry = buf[need_bytes:]
         # decode, dropping any odd trailing byte (shouldn't happen since we
