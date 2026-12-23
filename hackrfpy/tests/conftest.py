@@ -74,6 +74,81 @@ TAIL_ON_INTERRUPT = {tail_on_interrupt!r}
 IGNORE_INTERRUPT = {ignore_interrupt!r}
 BUSY_FAILS = {busy_fails!r}
 STDOUT_FLOOD = {stdout_flood!r}
+HELP_TEXT = {help_text!r}
+REJECT_B = {reject_b!r}
+ARGV_LOG = {argv_log!r}
+WRITE_SAMPLES = {write_samples!r}
+FLOW_THEN_STDERR = {flow_then_stderr!r}
+HONOR_N = {honor_n!r}
+CRT_TEXT = {crt_text!r}
+
+if ARGV_LOG:
+    with open(ARGV_LOG, "a") as fh:
+        fh.write(repr(sys.argv[1:]) + "\\n")
+
+if HELP_TEXT and "-h" in sys.argv:
+    sys.stdout.write(HELP_TEXT)
+    sys.exit(0)
+
+if REJECT_B and "-B" in sys.argv:
+    # what hackrf_transfer really does with an option it does not know: getopt
+    # complains on stderr, the usage text goes to STDOUT, and it exits ZERO
+    sys.stderr.write("hackrf_transfer: invalid option -- 'B'\\n")
+    sys.stdout.write(HELP_TEXT or "Usage:\\n")
+    sys.exit(0)
+
+if HONOR_N and "-r" in sys.argv:
+    # exactly -n samples, a byte pattern holding every value (0x0A included)
+    _n = int(sys.argv[sys.argv.index("-n") + 1]) if "-n" in sys.argv else 65536
+    _data = (bytes(range(256)) * (2 * _n // 256 + 1))[:2 * _n]
+    _target = sys.argv[sys.argv.index("-r") + 1]
+    if _target == "-":
+        if CRT_TEXT and os.name == "nt":
+            # what hackrf_transfer.exe does by omission: stdout in the C
+            # runtime's text mode. Python sets it binary at startup, so undo
+            # that; os.write goes through the CRT's _write, which translates.
+            import msvcrt
+            msvcrt.setmode(sys.stdout.fileno(), os.O_TEXT)
+        _mv = memoryview(_data)
+        while _mv:
+            _mv = _mv[os.write(sys.stdout.fileno(), _mv[:65536]):]
+    else:
+        with open(_target, "wb") as fh:
+            fh.write(_data)
+    if "-B" in sys.argv:
+        sys.stderr.write("Transfer statistics:\\n%d bytes transferred by M0\\n"
+                         "%d bytes transferred by M4\\n0 overruns, longest 0 bytes\\n"
+                         % (2 * _n, 2 * _n))
+    sys.exit(0)
+
+if WRITE_SAMPLES is not None:
+    with open(sys.argv[sys.argv.index("-r") + 1], "wb") as fh:
+        fh.write(b"\\x01\\x02" * WRITE_SAMPLES)
+
+if FLOW_THEN_STDERR:
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    # hackrf_transfer's real shutdown order: the interrupt only sets a flag,
+    # the write in progress has to finish, and only then is the summary
+    # printed. If nobody reads the pipe, the summary never appears.
+    _stop = []
+    for _s in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, _s):
+            signal.signal(getattr(signal, _s), lambda *a: _stop.append(1))
+    _until = time.monotonic() + 30.0
+    while not _stop and time.monotonic() < _until:
+        # os.write in a loop, not sys.stdout: Python's buffered writer gives up
+        # on a blocked write when a signal arrives, C's fwrite does not
+        _block = memoryview(b"\\x01\\x02" * 131072)
+        while _block:
+            try:
+                _block = _block[os.write(sys.stdout.fileno(), _block):]
+            except OSError:
+                sys.exit(1)                 # reader went away: no summary
+    sys.stderr.write(FLOW_THEN_STDERR)
+    sys.stderr.flush()
+    sys.exit(0)
 
 if BUSY_FAILS:
     # simulate hackrf_open()'s stale-claim race: fail with the Resource
@@ -174,7 +249,9 @@ def _write_stub(tools_dir, name, *, stdout_lines=(), stderr_lines=(),
                 stderr_flood=0, idle=False, exit_code=0, marker=None,
                 emit_bytes=None, tail_on_interrupt=None,
                 ignore_interrupt=False, busy_fails=0, stdout_flood=0,
-                emit_chunk_sizes=None):
+                emit_chunk_sizes=None, help_text=None, reject_b=False,
+                argv_log=None, write_samples=None, flow_then_stderr=None,
+                honor_n=False, crt_text=False):
     py_path = os.path.join(tools_dir, name + ".py")
     body = _STUB_TEMPLATE.format(
         marker=marker, stdout_lines=list(stdout_lines),
@@ -184,7 +261,9 @@ def _write_stub(tools_dir, name, *, stdout_lines=(), stderr_lines=(),
         emit_chunk_sizes=list(emit_chunk_sizes) if emit_chunk_sizes else None,
         tail_on_interrupt=tail_on_interrupt,
         ignore_interrupt=ignore_interrupt, busy_fails=busy_fails,
-        stdout_flood=stdout_flood)
+        stdout_flood=stdout_flood, help_text=help_text, reject_b=reject_b,
+        argv_log=argv_log, write_samples=write_samples,
+        flow_then_stderr=flow_then_stderr, honor_n=honor_n, crt_text=crt_text)
     with open(py_path, "w") as f:
         f.write(body)
 

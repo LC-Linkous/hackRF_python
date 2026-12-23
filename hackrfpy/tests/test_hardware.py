@@ -118,6 +118,42 @@ def test_capture_array_returns_exact_count():
 
 
 @pytest.mark.hardware
+def test_bounded_pipe_delivers_exactly_the_requested_bytes():
+    """Decides whether the Windows pipe corruption is newline translation.
+
+    hackrf_transfer never switches stdout to binary mode, so on Windows the C
+    runtime should turn every 0x0A byte of `-r -` into 0x0D 0x0A. Each extra
+    byte swaps I and Q from there on. Needs no station: with -n the size is
+    known, and extra bytes cannot come from lost samples.
+    """
+    h = HackRF()
+    n = 2_000_000
+    raw = b"".join(h._run(["transfer", "-r", "-", "-f", RX_FREQ, "-s", RX_RATE,
+                           "-l", 32, "-g", 28, "-n", n], mode="stream"))
+    a = np.frombuffer(raw, dtype=np.uint8)
+    lf = np.flatnonzero(a[1:] == 0x0A) + 1
+    after_cr = float(np.mean(a[lf - 1] == 0x0D)) if lf.size else 0.0
+    assert len(raw) == 2 * n, (
+        f"{len(raw) - 2 * n:+d} bytes; {after_cr:.1%} of 0x0A bytes follow a "
+        f"0x0D (a few % is normal, 100% means newline translation)")
+
+
+@pytest.mark.hardware
+def test_buffer_stats_reported_on_file_and_stream_paths(tmp_path):
+    h = HackRF()
+    if not h._stats_supported():
+        pytest.skip("hackrf_transfer has no -B")
+    h.capture(RX_FREQ, RX_RATE, num_samples=3_000_000, buffer_stats=True,
+              out=str(tmp_path / "cap.iq"))
+    assert h.last_transfer_stats["totals"] is not None
+    assert h.last_transfer_stats["samples_written"] == 3_000_000
+    # Over a second, so the per-second lines give a count even where the
+    # interrupt ends the tool before its summary (Windows before 2026.01)
+    h.capture_array(RX_FREQ, RX_RATE, 3_000_000, buffer_stats=True)
+    assert h.last_transfer_stats["overruns"] is not None
+
+
+@pytest.mark.hardware
 def test_capture_to_file_with_sigmf(tmp_path):
     h = HackRF()
     out = str(tmp_path / "cap.iq")
