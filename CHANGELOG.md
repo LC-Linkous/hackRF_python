@@ -63,6 +63,8 @@ corrupted in earlier versions; see Fixed. File captures were not affected.
   already required `-d`. Before, it started the transmitter and exited at
   once, which stopped it again.
 - `hrf rx` and `hrf scan` print their overrun summary on stderr.
+- The PyPI classifiers list Linux as well as Windows. It was verified on real
+  hardware in September.
 - `capture()` runs `hackrf_info` once after a file capture to fill in the
   board's identity. `sigmf=False` skips it.
 - `capture(num_samples=N)` compares the file with N and warns on a mismatch. A
@@ -110,7 +112,9 @@ corrupted in earlier versions; see Fixed. File captures were not affected.
 - `tools/`: receive-only scripts for checking real hardware:
   `hackrfpy_diagnostics.py` (full check and bug-report zip),
   `throughput_sweep.py`, `soak_test.py`, `gain_survey.py`,
-  `check_recording.py` and `verify_hackrf_stdout.py`. Tested against stub
+  `check_recording.py`, `verify_hackrf_stdout.py` and `hrf_check.py` (every
+  `hrf` command against a board, without writing firmware or transmitting).
+  Their `diagnostics/` output folder is in `.gitignore`. Tested against stub
   binaries on every CI platform.
 - A Linux job that builds the real `hackrf_transfer` from Great Scott
   Gadgets' source (a current release and 2021.03.1) against a fake libhackrf
