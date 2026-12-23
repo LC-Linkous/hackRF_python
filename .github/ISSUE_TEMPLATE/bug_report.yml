@@ -68,5 +68,5 @@ body:
     id: logs
     attributes:
       label: Logs / traceback
-      description: Full traceback or stderr output. Run with `verbose=True` / `-v` if possible.
+      description: Full traceback or stderr output. Run with `verbose=True` / `-v` if possible. If a board is involved, please also attach the zip from `uv run python tools/hackrfpy_diagnostics.py` (run from the `hackrfpy/` folder; it removes serial numbers and user/computer names).
       render: shell
