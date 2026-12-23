@@ -14,7 +14,10 @@ path.
 
 - **Report a bug** — open an issue with the bug template. Include your OS,
   Python version, `hackrf-tools` version (`hackrf_info`), and the exact command
-  or code that reproduces it.
+  or code that reproduces it. If a board is involved, run
+  `uv run python tools/hackrfpy_diagnostics.py --note "what went wrong"` from
+  `hackrfpy/` and attach the zip it writes: it collects all of that, plus raw
+  tool output, with serial numbers, user name and computer name removed.
 - **Request a feature** — open an issue with the feature template. Note that
   signal processing (demod, FFT, waterfalls) is intentionally **out of scope**
   for the library API — this project is transport + control. The `examples/`
@@ -45,10 +48,12 @@ Run these from the `hackrfpy/` directory:
 
 ```bash
 uv run pytest -m "not hardware"     # full hardware-free suite must pass
-uv run ruff check .                 # lint
-uv run ruff format .                # apply formatting
-uv run mypy src/hackrfpy            # type check (BLOCKING in CI)
+uv run ruff check .                 # lint (src, tests, examples and tools)
+uv run mypy                         # type check (BLOCKING in CI)
 ```
+
+Don't run `ruff format`: the codebase keeps its own style (see `pyproject.toml`)
+and the formatter would rewrite almost every file. Match the surrounding code.
 
 Also expected with a code PR:
 
@@ -62,10 +67,17 @@ Also expected with a code PR:
   requires a full-suite run on Windows with a real HackRF attached (hardware
   tests passing), reported in the PR. See the policy below.
 
-CI runs the suite on Windows and macOS across Python 3.11–3.13. Windows is
-the primary — and only hardware-verified — platform, so process-lifecycle
-changes must pass there specifically. Linux is not in the CI matrix: see the
-platform standard in the coverage policy below.
+CI (`.github/workflows/tests.yml`) runs four jobs:
+
+- **test** — the hardware-free suite on Windows, Linux and macOS across Python
+  3.11–3.13, with the 85% coverage gate. Windows is the primary platform, so
+  process-lifecycle changes must pass there specifically.
+- **windows-pipe** — the newline repair against the real Windows C runtime's
+  text mode. Fails if that test is skipped rather than passed.
+- **linux-real-tool** — builds the real `hackrf_transfer` from Great Scott
+  Gadgets' source (a current release and 2021.03.1) against a fake libhackrf
+  and runs `tests/test_real_tool.py` against it. Fails if anything is skipped.
+- **lint** — ruff, mypy, and a check that tracked files use LF line endings.
 
 ## Adding a command
 
@@ -91,10 +103,33 @@ tests import. Don't hard-code envelope numbers in a method.
 ## Tests that touch hardware
 
 Tests that need a real board are marked `@pytest.mark.hardware` and self-skip
-when no device is detected. A second, lighter category is marked with a
-`needs_tools` skipif: those need the real `hackrf-tools` binaries on `PATH`
-but **no board**, so they run on any machine with the tools installed — which
-is why passed/skipped counts differ between machines. Parser fixtures live in
+when no device is detected. They must stay receive-only. Everything else must
+run without a board *and* without `hackrf-tools` installed (CI has neither), so
+don't skip a test on `shutil.which("hackrf_transfer")`: give it stub binaries
+instead.
+
+Most tests use stub binaries from the factory in `tests/conftest.py`
+(`stub_device`). Besides canned output, a stub can honour `-n` exactly
+(`honor_n=True`), write through the Windows C runtime in text mode like
+`hackrf_transfer.exe` does (`crt_text=True`), print `-B` statistics, or keep
+writing until interrupted. Use these rather than spawning processes by hand.
+
+### Tests against the real `hackrf_transfer`
+
+`tests/test_real_tool.py` runs hackrfpy against the real tool, built from Great
+Scott Gadgets' source with `tests/realtool/fakelib.c` standing in for the board.
+It skips unless told where the builds are. To run it locally (Linux):
+
+```bash
+git clone --depth 1 --branch v2026.01.3 https://github.com/greatscottgadgets/hackrf /tmp/hackrf-new
+git clone --depth 1 --branch v2021.03.1 https://github.com/greatscottgadgets/hackrf /tmp/hackrf-old
+sh tests/realtool/build.sh /tmp/hackrf-new /tmp/rt/new
+sh tests/realtool/build.sh /tmp/hackrf-old /tmp/rt/old
+HACKRFPY_REAL_TOOL=/tmp/rt/new HACKRFPY_REAL_TOOL_OLD=/tmp/rt/old uv run pytest tests/test_real_tool.py
+```
+
+Add a test here when a change depends on how the tool itself behaves: its
+shutdown order, its statistics output, or how it handles an option. Parser fixtures live in
 `tests/fixtures/` and are frozen from real hardware output via
 `tests/collect_real_data.py`. If you add a parser, add a real-output fixture
 rather than a hand-written one where possible.
@@ -110,7 +145,18 @@ rather than a hand-written one where possible.
   board, so this is the human half of the quality gate; maintainers may
   re-verify on their own hardware before merge.
 - New public methods need a README entry in the Method Reference in the main repo README
-  and, ideally, a runnable example under `examples/`.
+  and, ideally, a runnable example under `examples/`. If the method is
+  reachable from the command line, add the matching `hrf` option and a line in
+  the README's CLI Reference.
+
+## Diagnostic tools
+
+`hackrfpy/tools/` holds receive-only scripts for checking real hardware and
+collecting bug-report evidence (see `tools/README.md`). They aren't part of the
+installed package, but `tests/test_tools.py` runs each of them against stub
+binaries on every CI platform, so changes to the library that break them fail
+CI. Keep them receive-only, give every script `--help`, and add a test when
+you add a script.
 
 ## License
 
@@ -133,7 +179,8 @@ hardware-evidence requirement below).
 attached, so the stub suite is necessary but not sufficient: any PR that
 changes code under `src/hackrfpy/` must include evidence of a full-suite
 run — hardware tests included and passing — on Windows with a real HackRF
-attached. Paste the pytest tail in the PR description. Changes limited to
+attached. Paste the pytest tail in the PR description; the summary table from
+`tools/hackrfpy_diagnostics.py --tests` is welcome too. Changes limited to
 docs, examples, or tests are exempt. The gates that CI *can* enforce
 (coverage, lint, types, docstrings) stay automated; this one is enforced by
 review.

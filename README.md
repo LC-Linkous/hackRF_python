@@ -487,6 +487,13 @@ with h.sweep_stream(88e6, 108e6) as rows:
         update_display(row)
 ```
 
+Rows arrive one segment at a time and out of frequency order. `sweep_passes` does the stitching for you and yields one contiguous, frequency-sorted spectrum per complete pass:
+
+```python
+for p in h.sweep_passes(88e6, 108e6, num_sweeps=3):
+    print(p["start"], p["stop"], p["points"], p["level"].max())   # level: float32 dB array
+```
+
 ### Scan-then-Capture Pipeline
 
 A pipeline the class can express that CLI-only tools cannot: sweep a band, find the strongest bin, and capture there.
@@ -664,6 +671,15 @@ with h.open_receiver(100e6, 8e6) as rx:
 * **Signature:** `sweep_stream(f_min_hz, f_max_hz, **kwargs)`
 * **Returns:** a context manager around the sweep generator; reaps `hackrf_sweep` on exit. Use for live/indefinite consumers.
 
+#### `sweep_passes`
+* **Signature:** `sweep_passes(f_min_hz, f_max_hz, *, bin_width=None, lna=16, vga=20, amp=False, num_sweeps=None)`
+* **Returns:** a generator of whole passes: `{start, stop, bin_width, points, level, date, time, segments, contiguous}`, where `level` is a `float32` array in ascending frequency.
+* **Notes:** `sweep()` with `iter_sweep_passes()` applied. A pass ends when a segment repeats, not when the timestamp changes (real `hackrf_sweep` stamps every row separately). Bins a pass never covered are NaN and `contiguous` is False. Close the generator, or break out of the loop, to stop `hackrf_sweep`.
+
+#### `iter_sweep_passes` (staticmethod)
+* **Signature:** `iter_sweep_passes(rows)`
+* **Returns:** the same pass dicts as `sweep_passes`, from rows you already have (from `sweep()`, `sweep_collect()` or `parse_sweep_line()`). Pure; no device.
+
 #### `sweep_to_file`
 * **Builds:** `hackrf_sweep -f <lo:hi> -l -g -a -r <out> [-w] [-1] [-N] [-B|-I]`
 * **Signature:** `sweep_to_file(f_min_hz, f_max_hz, out, *, binary=False, inverse_fft=False, bin_width=None, lna=16, vga=20, amp=False, one_shot=False, num_sweeps=None, print_cmd=False)`
@@ -705,8 +721,8 @@ with h.open_receiver(100e6, 8e6) as rx:
 * **Returns:** a report dict (`tools`, `boards`, `mode`, `tool_version`, `features`, `disk_free_bytes`, `problems`) and prints a readable summary. Only the **core** tools (info, transfer, sweep) count as problems when missing; the device-management extras are optional.
 
 #### `features`
-* **Signature:** `features(tool_version=None)`
-* **Returns:** capability flags derived from the tools version (`stdout_streaming`, `sweep_num_sweeps`, `bias_tee`). Probes the device if no version is passed. Lets callers gate behavior on tool capability instead of re-deriving it per call.
+* **Signature:** `features(tool_version=None, firmware_version=None)`
+* **Returns:** capability flags (`stdout_streaming`, `sweep_num_sweeps`, `bias_tee`) derived from the version strings. The firmware version (e.g. `2024.02.1`) is the reliable signal; the tools version is often a git hash. Probes the device if neither is passed. Lets callers gate behavior on tool capability instead of re-deriving it per call.
 
 #### `from_device` (classmethod)
 * **Signature:** `HackRF.from_device(*, tools_dir=None, verbose=False, serial=None)`
@@ -789,6 +805,7 @@ The `confirm=True` requirement exists because flashing firmware is the single mo
 | Function / method | Purpose |
 |---|---|
 | `decode_iq(raw)` | bytes of interleaved int8 → normalized `complex64`. Drops a dangling odd byte rather than crashing. |
+| `encode_iq(iq)` | `complex64` → interleaved int8 bytes, the exact inverse of `decode_iq`: decoding then encoding gives back the same bytes. Clips to the int8 range. Module-level, and also `HackRF.encode_iq`. Use it to write samples back out, e.g. as a `-t` transmit source. |
 | `load_iq(path, count=None, offset_samples=0)` | file → `complex64`; the file twin of `decode_iq`, with bounded/offset reads. Module-level, no device needed. |
 | `write_sigmf_meta(...)` / `read_sigmf_meta(path)` | write/read the `.sigmf-meta` sidecar. The reader accepts the `.iq` or `.sigmf-meta` path. |
 | `parse_transfer_stats(stderr_text)` | `hackrf_transfer` stderr → dict of overruns, per-second rows, end-of-run totals, stalls. Module-level. |
@@ -879,6 +896,11 @@ hrf presets                       # list band presets
 # receive
 hrf rx -f 433.92M -s 8M -n 2000000 -o capture.iq
 hrf rx --preset ads-b -n 4000000  # a preset can supply the frequency
+hrf rx -f 433.92M -s 20M -n 40000000 --buffer-stats   # also print lost samples
+hrf rx -f 433.92M -n 2000000 --strict                 # fail if any were lost
+hrf rx -f 433.92M -n 2000000 --meta core:description="roof antenna"
+hrf rx -f 433.92M -s 8M -o long.iq                    # no -n/-d: records until Ctrl-C
+hrf rx -f 98.1M -s 2M -o - | my_demod                 # raw int8 I/Q on stdout, for piping
 
 # sweep (CSV to stdout, or to a file; -B / -I binary passthrough need -o)
 hrf sweep --f-min 88M --f-max 108M
@@ -888,12 +910,33 @@ hrf sweep --f-min 88M --f-max 108M -o fm.bin -B
 # power monitoring and multi-frequency scanning
 hrf monitor 98.1M 103.7M -d 10    # power over time via one sweep
 hrf scan 98.1M 433.92M -n 262144  # per-frequency capture power (dBFS)
+hrf scan 98.1M 433.92M --buffer-stats                 # ...and overruns per frequency
 
 # transmit (TX mode required)
 hrf mode tx
 hrf tx signal.iq -f 433.92M -s 8M -x 20
+hrf tx signal.iq -f 433.92M -s 8M -R --max-duration 30   # repeat needs a time cap
 hrf tx --cw -f 433.92M -s 2M -d 2 # bounded CW test tone; -d is mandatory
+
+# device management (options after hrf's own go to the hackrf_* tool unchanged)
+hrf clock -a                      # hackrf_clock: read settings for all clocks
+hrf clock -i                      # is there a CLKIN signal?
+hrf operacake                     # list Opera Cake boards (hackrf_operacake -l)
+hrf operacake -- -h               # hackrf_operacake's own help
+hrf debug --si5351c -n 0 -r       # hackrf_debug: read a register (advanced)
+hrf spiflash read backup.bin      # copy the firmware flash to a file
+hrf spiflash reset                # reboot the board
+hrf spiflash write hackrf_one_usb.bin --confirm   # flash firmware (see below)
+hrf cpldjtag hackrf_cpld_default.xsvf --confirm   # old firmware only
 ```
+
+`hrf spiflash write` and `hrf cpldjtag` refuse to run without `--confirm`, because an interrupted write or the wrong image can leave the board needing DFU recovery. They also stop if the image file is missing or empty, or if several boards are connected and the target is ambiguous: give `spiflash write` a `--serial`, and for `cpldjtag` (which can't choose a board) connect only the one to program. Take a `hrf spiflash read` backup first. `--print-cmd` shows the command without any of these checks. For `clock`, `operacake` and `debug`, put hrf's own options (`--serial`, `--print-cmd`, `-v`) before the tool's.
+
+`hrf rx` with neither `-n` nor `-d` records until Ctrl-C, then stops `hackrf_transfer` cleanly and writes the sidecar. `-o -` sends raw int8 I/Q to stdout instead of a file, for piping into another program; on Windows it goes through the same newline repair as the library's stream paths, and all messages go to stderr. `hrf tx -R` needs `--max-duration` (or `-d`/`-n`), just as `hrf tx --cw` needs `-d`.
+
+If the `hackrf_*` tools aren't on your PATH (common on Windows), pass `--tools-dir C:\path\to\hackrf-tools` to any command, or set the `HACKRFPY_TOOLS_DIR` environment variable once. The library reads the same variable when `tools_dir` isn't given.
+
+On `rx` and `scan`, `--buffer-stats` reports overruns (samples the board lost because the computer fell behind) and `--strict` turns them, or a capture shorter than asked for, into a non-zero exit. `rx` also takes `--no-hash` to leave the sha256 out of the sidecar and `--meta KEY=VALUE` (repeatable) to add your own sidecar fields.
 
 Most commands accept `--print-cmd` to print the underlying `hackrf_*` command without running it, `--force` to downgrade range rejects to warnings, `--serial` to select a board, and `-v/--verbose`. Frequencies accept unit suffixes (`433.92M`, `1.09G`).
 
@@ -935,7 +978,7 @@ A software-defined radio moves the radio's "knobs" (that is, functions for tunin
 * An interrupted capture can leave a partially written file; the library stops children with a clean interrupt (not a hard kill) specifically so recordings aren't truncated mid-sample-pair.
 * Tool version matters. Stdout streaming (`-r -`) and bounded sweeps (`sweep -N`) need reasonably modern `hackrf-tools`; `preflight`/`features` will warn on versions too old.
 * On Windows, `hackrf_transfer` writes its stdout stream (`-r -`) in text mode, which inserts a 0x0D before every 0x0A sample byte. hackrfpy detects and undoes this on every stream path, so you don't need to do anything; captures to a file were never affected.
-* On Windows, point `tools_dir` at your `hackrf-tools` folder if the binaries aren't on `PATH` — the library resolves the `.exe` names for you.
+* On Windows, point `tools_dir` (or `hrf --tools-dir`, or the `HACKRFPY_TOOLS_DIR` environment variable) at your `hackrf-tools` folder if the binaries aren't on `PATH` — the library resolves the `.exe` names for you.
 
 
 ## FAQs
