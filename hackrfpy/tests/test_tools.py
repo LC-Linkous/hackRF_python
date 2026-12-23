@@ -36,7 +36,7 @@ def _script(name, *args, cwd=None):
 
 @pytest.mark.parametrize("name", ["hackrfpy_diagnostics", "throughput_sweep",
                                   "soak_test", "gain_survey", "check_recording",
-                                  "verify_hackrf_stdout"])
+                                  "verify_hackrf_stdout", "hrf_check"])
 def test_help(name):
     r = _script(name, "--help")
     assert r.returncode == 0, r.stderr
@@ -133,3 +133,150 @@ def test_verify_hackrf_stdout(stub_device, tmp_path):
     else:
         assert r.returncode == 0, r.stdout + r.stderr
         assert verdicts["pipe"] == verdicts["shell"] == "CLEAN"
+
+
+# ---------------------------------------------------------------------
+# hrf_check: a small fake board, so its verdicts can be tested both ways
+# ---------------------------------------------------------------------
+FAKE_TRANSFER = """
+import os, signal, sys, time
+a, stop = sys.argv, []
+if "-h" in a:
+    print("[-B]"); sys.exit(0)
+for name in ("SIGINT", "SIGBREAK"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), lambda *_: stop.append(1))
+target = a[a.index("-r") + 1]
+left = 2 * int(a[a.index("-n") + 1]) if "-n" in a else None
+if SHORT and left:
+    left -= 512
+if target == "-":
+    fd = sys.stdout.fileno()
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(fd, os.O_BINARY)
+else:
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0))
+block = bytes(range(256)) * 512
+try:
+    while not stop and left != 0:
+        k = os.write(fd, block if left is None else block[:left])
+        left = None if left is None else left - k
+        if left is None:
+            time.sleep(0.03)               # about 2 Msps
+except OSError:
+    sys.exit(1)
+if "-B" in a:
+    sys.stderr.write("Transfer statistics:\\n2 bytes transferred by M0\\n"
+                     "2 bytes transferred by M4\\n0 overruns, longest 0 bytes\\n")
+"""
+FAKE_SPIFLASH = """
+import sys
+a = sys.argv
+if "-r" in a:
+    n = int(a[a.index("-l") + 1]) if "-l" in a else 1 << 20
+    data = bytes(range(256)) * 4096
+    if SHORT and "-l" in a:
+        data = data[1:]
+    open(a[a.index("-r") + 1], "wb").write(data[:n])
+"""
+FAKE_SWEEP = """
+import sys
+a, rows = sys.argv, []
+for _ in range(int(a[a.index("-N") + 1]) if "-N" in a else 1):
+    for lo in (88, 98, 93, 103):
+        rows.append(f"2026-12-23, 10:00:00.000000, {lo}000000, {lo + 5}000000, "
+                    "1000000.00, 20, -70.1, -71.2, -72.3, -73.4, -74.5")
+text = chr(10).join(rows) + chr(10)
+if "-r" in a:
+    open(a[a.index("-r") + 1], "w").write(text)
+else:
+    sys.stdout.write(text)
+"""
+
+
+def _fake_board(stub_device, short=False):
+    h = stub_device(info={}, transfer={}, sweep={}, clock={}, operacake={}, debug={},
+                    spiflash={}, cpldjtag={})
+    with open(os.path.join(os.path.dirname(__file__), "fixtures", "hackrf_info.txt")) as f:
+        info = f.read()
+    say = "import sys\nsys.stdout.write({!r})\n".format
+    for name, body in {"info": say(info), "transfer": FAKE_TRANSFER, "sweep": FAKE_SWEEP,
+                       "clock": say("clock 0: on\n"), "debug": say("[  0] -> 0x11\n"),
+                       "operacake": say("Opera Cakes found: None\n"),
+                       "spiflash": FAKE_SPIFLASH, "cpldjtag": say("")}.items():
+        path = os.path.join(h.tools_dir, "hackrf_" + name)
+        body = f"SHORT = {short}\n" + body
+        # conftest's launchers: a script on POSIX, name.bat -> name.py on Windows
+        with open(path + ".py" if os.name == "nt" else path, "w") as f:
+            f.write(body if os.name == "nt" else f"#!{sys.executable}\n{body}")
+    return h.tools_dir
+
+
+def _hrf_check(tools_dir, tmp_path, *args):
+    rc = _load("hrf_check").main(["--tools-dir", tools_dir, "--out", str(tmp_path / "out"),
+                                  "--rate", "2", *args])
+    folder = next(p for p in (tmp_path / "out").iterdir() if p.is_dir())
+    report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    return rc, {c["id"]: c for c in report["checks"]}, folder
+
+
+def test_hrf_check_passes_on_a_working_board(stub_device, tmp_path, monkeypatch):
+    monkeypatch.delenv("HACKRFPY_TOOLS_DIR", raising=False)
+    rc, checks, folder = _hrf_check(_fake_board(stub_device), tmp_path, "--reset")
+    bad = {i: c["notes"] for i, c in checks.items() if c["status"] not in ("PASS", "INFO")}
+    assert not bad and rc == 0, bad
+    assert len(checks) == 15
+    # never transmits, never writes: only dry runs and refusals may mention it
+    for c in checks.values():
+        for r in c["runs"]:
+            cmd = r["command"].split()
+            if cmd[1] in ("tx", "cpldjtag") or cmd[1:3] == ["spiflash", "write"]:
+                assert "-h" in cmd or "--print-cmd" in cmd or r["exit"] == 2, r
+    text = (folder / "report.json").read_text(encoding="utf-8")
+    assert "457863c82b4f3f" not in text and "SERIAL1" in text
+    assert folder.with_suffix(".zip").is_file()
+
+
+def test_hrf_check_reports_what_is_broken(stub_device, tmp_path):
+    rc, checks, _ = _hrf_check(_fake_board(stub_device, short=True), tmp_path,
+                               "--only", "flash,rx,stdout")
+    assert rc == 1 and set(checks) == {"board", "flash", "rx", "stdout"}
+    assert "doesn't match" in str(checks["flash"]["notes"])
+    assert "samples, not 1000000" in str(checks["rx"]["notes"])
+    assert "expected 2000000" in str(checks["stdout"]["notes"])
+
+
+def test_hrf_check_without_a_board(stub_device, tmp_path):
+    h = stub_device(info=dict(stdout_lines=["No HackRF boards found.\n"], exit_code=1),
+                    transfer={}, sweep={})
+    rc, checks, _ = _hrf_check(h.tools_dir, tmp_path, "--only", "rx")
+    assert rc == 2 and checks["rx"]["status"] == "SKIP"
+
+
+def test_hrf_check_stopped_early_still_reports(stub_device, tmp_path, monkeypatch):
+    mod = _load("hrf_check")
+
+    def interrupted(s, c):
+        s.hrf("mode")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod, "check_rx", interrupted)
+    mod.main(["--tools-dir", _fake_board(stub_device), "--out", str(tmp_path / "out"),
+              "--only", "rx,scan"])
+    report = json.loads(next((tmp_path / "out").glob("*/report.json")).read_text(encoding="utf-8"))
+    assert [(c["id"], c["status"]) for c in report["checks"]] == [("board", "PASS"),
+                                                                  ("rx", "SKIP")]
+    assert len(report["checks"][1]["runs"]) == 1
+
+
+def test_reports_hide_the_board_ids_in_every_form():
+    redact = _load("hackrfpy_diagnostics").Redactor(True)
+    redact.add_serials(["0000000000000000457863c82b4f3f"])
+    for text in ("Serial number: 0000000000000000457863c82b4f3f\n"
+                 "Part ID Number: 0xa0001234 0x00561234",
+                 "{'serial_number': '0000000000000000457863c82b4f3f', "
+                 "'part_id_number': '0xa0001234 0x00561234', 'index': '0'}"):
+        out = redact(text)
+        assert "457863c82b4f3f" not in out and "1234" not in out, out
+    assert "'index': '0'" in out                    # and nothing else is eaten

@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Work on the current development branch. Entries move to a versioned section on
-release.
+## [1.3.0] - 2026-12-23
+
+Lost-sample reporting, fuller SigMF provenance, and a fix for corrupted
+streams on Windows. All additions are opt-in or return more information
+without changing what was already returned.
+
+**Upgrade note for Windows users:** samples from the pipe-based paths
+(`capture_array()`, `capture_stream()`, `capture_callback()`,
+`scan_frequencies()`, `capture(to_stdout=True)`, `open_receiver()`) were
+corrupted in earlier versions; see Fixed. File captures were not affected.
 
 ### Added
 - Lost-sample reporting. `buffer_stats=True` on `capture()`, `capture_array()`
@@ -27,26 +35,45 @@ release.
   the overrun count when it was requested. `capture(sigmf_extra={...})` adds
   caller keys. Every non-core namespace used is declared in `core:extensions`.
 - `write_sigmf_meta(start_time=...)`.
-- `tools/`: receive-only scripts for checking real hardware:
-  `hackrfpy_diagnostics.py` (full check and bug-report zip),
-  `throughput_sweep.py`, `soak_test.py`, `gain_survey.py`,
-  `check_recording.py` and `verify_hackrf_stdout.py`. Tested against stub
-  binaries on every CI platform.
-- CI: a Linux job that builds the real `hackrf_transfer` from Great Scott
-  Gadgets' source (a current release and 2021.03.1) against a fake libhackrf
-  and runs hackrfpy against it (`tests/test_real_tool.py`). It covers the
-  tool's real shutdown, statistics and option handling, which the stubs only
-  imitate.
-- CI: a Windows job that runs the newline repair against the real C runtime's
-  text mode, and fails if that test is skipped rather than passed.
+- `hrf rx` and `hrf scan`: `--buffer-stats` (print overruns) and `--strict`
+  (non-zero exit on overruns or a short capture). `hrf rx` also takes
+  `--no-hash` and a repeatable `--meta KEY=VALUE` for sidecar fields.
+- `hrf --tools-dir` (before or after the subcommand) and a
+  `HACKRFPY_TOOLS_DIR` environment variable, which `HackRF()` also reads when
+  `tools_dir` isn't given. Until now `hrf` couldn't use tools that weren't on
+  PATH, and the error message pointed at a `[tools].dir` config setting that
+  nothing read.
+- `hrf rx -o -`: raw int8 I/Q on stdout for piping, through the library's
+  stream path (so repaired on Windows), with messages on stderr. A reader
+  that closes the pipe early (`| head -c ...`) ends the run cleanly, and
+  `--strict` doesn't count that as lost samples.
+- `hrf scan --bias-tee` and `--bw`, as on `hrf rx`.
+- `examples/sample_data/` is back: three 0.5 s recordings at 2 Msps (FM,
+  433 MHz, 915 MHz) with sidecars and sweep CSVs. It was deleted in September
+  while the README still documented it.
+- Device management in `hrf`: `hrf clock`, `hrf operacake` and `hrf debug`
+  pass their options straight to the matching `hackrf_*` tool (bare
+  `hrf operacake` lists boards); `hrf spiflash read|reset|write`; and
+  `hrf cpldjtag`. Flash writes need `--confirm`, as in the library, and
+  before writing `hrf` also checks that the image exists and isn't empty, and
+  asks for `--serial` if several boards are connected.
 
 ### Changed
+- `hrf tx -R` requires `--max-duration` (or `-d`/`-n`), as `hrf tx --cw`
+  already required `-d`. Before, it started the transmitter and exited at
+  once, which stopped it again.
+- `hrf rx` and `hrf scan` print their overrun summary on stderr.
 - `capture()` runs `hackrf_info` once after a file capture to fill in the
   board's identity. `sigmf=False` skips it.
 - `capture(num_samples=N)` compares the file with N and warns on a mismatch. A
   full disk previously passed silently: `hackrf_transfer` exits 0.
 
 ### Fixed
+- Ctrl-C during `spiflash_write()` or `cpldjtag()` no longer kills the tool
+  part-way through writing firmware, which could leave the board needing DFU
+  recovery. The write now finishes first.
+- `HackRF(serial=...).cpldjtag()` ignored the serial and programmed whichever
+  board the tool opened first; it now passes `-d` like the other tools.
 - Corrupted samples from `capture_array()`, `capture_stream()`,
   `capture_callback()`, `scan_frequencies()`, `capture(to_stdout=True)` and
   `open_receiver()` on Windows. `hackrf_transfer` writes `-r -` in text mode
@@ -60,10 +87,44 @@ release.
   start time in the sidecar.
 - SigMF `core:datetime` is the start of the capture, not the time the sidecar
   was written (after the end).
+- `hrf rx` with neither `-n` nor `-d` exited immediately with a few
+  milliseconds of samples; it now records until Ctrl-C, stops cleanly and
+  writes the sidecar. `hrf rx -o -` wrote nothing and left a file named
+  `-.sigmf-meta`.
+- `examples/benchmark.py` understated the sustained rate (7.2 of 8 Msps at the
+  default 6 s run) and so reported a "possible real limit" on machines that
+  kept up: it stopped the clock after shutting the stream down. Its overrun
+  fallback read an attribute `HackRF` doesn't have, so it always found none;
+  it now uses `buffer_stats=True`.
+- README: documented `encode_iq`, `sweep_passes`, `iter_sweep_passes` (added in
+  1.2.0) and `features(firmware_version=...)`. `CITATION.cff` now names this
+  release (it said 1.0.1). `CONTRIBUTING.md` describes the current CI jobs,
+  the tools and the real-tool tests, and no longer tells contributors to run
+  `ruff format` (which would rewrite almost every file).
 - `PersistentReceiver.read()` no longer re-copies its whole buffer for every
   chunk, and serves small reads from what it already holds. Previously each
   call pulled at least one new chunk, so many small reads grew the internal
   buffer without bound.
+
+### Tools and CI
+- `tools/`: receive-only scripts for checking real hardware:
+  `hackrfpy_diagnostics.py` (full check and bug-report zip),
+  `throughput_sweep.py`, `soak_test.py`, `gain_survey.py`,
+  `check_recording.py` and `verify_hackrf_stdout.py`. Tested against stub
+  binaries on every CI platform.
+- A Linux job that builds the real `hackrf_transfer` from Great Scott
+  Gadgets' source (a current release and 2021.03.1) against a fake libhackrf
+  and runs hackrfpy against it (`tests/test_real_tool.py`). It covers the
+  tool's real shutdown, statistics and option handling, which the stubs only
+  imitate.
+- A Windows job that runs the newline repair against the real C runtime's
+  text mode, and fails if that test is skipped rather than passed.
+- Tests for open-ended transmits (`transmit(repeat=True)` without
+  `max_duration`, `transmit_cw()` without a duration): the handle is live, on
+  the atexit backstop, stopped by the clean interrupt, and reaped if the child
+  ignores it. Stub binaries only; nothing transmits.
+- Removed three tests that only ran where hackrf-tools was installed (never in
+  CI) and duplicated CLI tests that do run; the fourth now uses stub binaries.
 
 ## [1.2.0] - 2026-11-14
 
@@ -491,7 +552,8 @@ Initial public release.
 - Validation layer with hard-range checks, gain snapping to real device steps,
   and a parameter readback (`last_params`) reflecting the values actually used.
 
-[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.2.0...HEAD
+[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.0...HEAD
+[1.3.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.2.0...V1.3.0
 [1.2.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.1.0...V1.2.0
 [1.1.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.0.0...V1.1.0
 [1.0.0]: https://github.com/LC-Linkous/hackRF_python/releases/tag/V1.0.0

@@ -796,7 +796,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
              duration: float | None = None, text: bool = False,
              check: bool = True, print_cmd: bool = False, kind: str = "rx",
              read_samples: int = 65536,
-             on_stderr: Callable[[str], None] | None = None) -> Any:
+             on_stderr: Callable[[str], None] | None = None,
+             uninterruptible: bool = False) -> Any:
         # argv: full command list whose [0] is a TOOLS key, e.g.
         #       ["transfer", "-r", "out.iq", ...]; resolved to a real path here.
         #
@@ -816,6 +817,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         #            before any error is raised (once per busy retry, so the
         #            last call wins). Not used by "handle", whose caller owns
         #            the output.
+        #
+        # uninterruptible: blocking mode only, for firmware writes. Ctrl-C
+        #            neither reaches the child nor stops the wait for it.
         resolved = [self.resolve(argv[0])] + [str(a) for a in argv[1:]]
         if self.serial and argv[0] in C.TOOLS_WITH_SERIAL:
             resolved[1:1] = ["-d", str(self.serial)]
@@ -849,7 +853,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
             raise HackRFValueError("timed mode requires duration")
 
         for _busy_attempt in range(max(0, int(self.busy_retries)) + 1):
-            out, err, rc = self._run_once(resolved, mode, duration, text)
+            out, err, rc = self._run_once(resolved, mode, duration, text,
+                                          uninterruptible)
             if on_stderr is not None:
                 on_stderr(self._text_of(err))
             blob = self._text_of(err) + self._text_of(out)
@@ -885,11 +890,25 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         return blob or ""
 
     def _run_once(self, resolved: list[Any], mode: str,
-                  duration: float | None, text: bool) -> tuple[Any, Any, Any]:
+                  duration: float | None, text: bool,
+                  uninterruptible: bool = False) -> tuple[Any, Any, Any]:
         self._launched_at = datetime.now(timezone.utc)
         proc = subprocess.Popen(resolved, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=text,
-                                creationflags=_CREATION_FLAGS)
+                                creationflags=_CREATION_FLAGS,
+                                # a terminal sends Ctrl-C to its whole process
+                                # group; a new session keeps the child out of
+                                # it (on Windows _CREATION_FLAGS already does)
+                                start_new_session=uninterruptible)
+        while uninterruptible:
+            # Killing a firmware write half way can brick the board, which is
+            # worse than an ignored Ctrl-C.
+            try:
+                out, err = proc.communicate()
+                return out, err, proc.returncode
+            except KeyboardInterrupt:
+                self.warn("still writing firmware: Ctrl-C is ignored until it "
+                          "finishes. Don't unplug the board.")
         try:
             if mode == "timed":
                 # communicate(timeout=) drains stdout/stderr WHILE waiting, so

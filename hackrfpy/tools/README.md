@@ -8,6 +8,7 @@ if `hackrf_transfer` isn't on your PATH.
 | Script | Board needed | What it answers |
 |---|---|---|
 | `hackrfpy_diagnostics.py` | yes | Does everything work on this machine? Runs every receive path and writes a zip to attach to a bug report, with serial numbers, user name and computer name removed. Start here. |
+| `hrf_check.py` | yes | Do the `hrf` commands work on this board? Runs every command, including `clock`, `debug` and `spiflash read`, and writes a zip. Never writes firmware; transmit commands are only printed. `--reset` also reboots the board. |
 | `throughput_sweep.py` | yes | What's the highest sample rate this computer keeps up with, through a file and through a pipe? `--consumer-ms` shows how much processing time per block a pipe leaves you. |
 | `soak_test.py` | yes | Does it stay healthy for hours? Watches for occasional overruns, memory growth, leftover processes and the board refusing to open. |
 | `gain_survey.py` | yes | Which LNA/VGA gains suit this antenna and frequency without clipping? |

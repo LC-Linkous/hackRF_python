@@ -97,10 +97,10 @@ TOOLS = {
 }
 
 # Tools that accept `-d <serial>` for multi-board selection. hackrf_info
-# always lists every board and hackrf_cpldjtag predates the convention, so
-# both are excluded; HackRF(serial=...) injects -d for the rest.
+# always lists every board, so it is excluded; HackRF(serial=...) injects -d
+# for the rest.
 TOOLS_WITH_SERIAL = ("transfer", "sweep", "clock", "spiflash",
-                     "operacake", "debug")
+                     "operacake", "debug", "cpldjtag")
 
 # The minimum set required for the common capture/sweep workflow. doctor()
 # treats only these as hard problems when missing; the rest are optional

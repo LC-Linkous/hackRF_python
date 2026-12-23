@@ -176,7 +176,9 @@ class Redactor:
         for name, label in ((self._user(), "USER"), (socket.gethostname(), "HOST")):
             if name and len(name) >= 3 and name.lower() != "localhost":
                 self.subs.append((re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.I), label))
-        self.subs.append((re.compile(r"(Part ID Number:\s*)0x\w+(\s+0x\w+)?"), r"\1REDACTED"))
+        # as hackrf_info prints it, and as HackRF.info() / `hrf info` names it
+        self.subs.append((re.compile(r"(Part ID Number:\s*|part_id_number\W+)0x\w+(\s+0x\w+)?"),
+                          r"\1REDACTED"))
         self.subs.append((re.compile(r"(Serial number:\s*)[0-9a-fA-F]{8,}"), r"\1SERIAL"))
 
     @staticmethod

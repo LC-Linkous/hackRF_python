@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 from hackrfpy import cli
+from hackrfpy import core as cli_core
 from hackrfpy.exceptions import HackRFValueError
 
 
@@ -577,6 +578,35 @@ def test_rx_to_stdout_reader_closing_early_is_not_a_loss(
     assert "reader closed the pipe" in err and reader.writes == 2
 
 
+def test_windows_reports_a_closed_pipe_as_einval(monkeypatch):
+    import errno
+    einval = OSError(errno.EINVAL, "Invalid argument")
+    monkeypatch.setattr(cli, "_WINDOWS", True)
+    assert cli._reader_gone(einval) and cli._reader_gone(BrokenPipeError())
+    assert not cli._reader_gone(OSError(errno.ENOSPC, "disk full"))
+    monkeypatch.setattr(cli, "_WINDOWS", False)
+    assert not cli._reader_gone(einval)
+
+
+def test_rx_to_a_real_pipe_closed_early(cli_env, working_transfer):
+    # a real OS pipe and a separate process, so Windows shows its own error
+    import subprocess
+    p = subprocess.Popen([sys.executable, "-m", "hackrfpy.cli", "--tools-dir",
+                          cli_env.tools, "rx", "-f", "100M", "-n", "4000000",
+                          "-o", "-", "--strict"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert p.stdout.read(1000)
+    p.stdout.close()
+    err = p.stderr.read().decode(errors="replace")
+    assert p.wait(timeout=30) == 0, err
+    assert "reader closed the pipe" in err
+
+
+def test_rx_to_stdout_refuses_segments(cli_env, working_transfer):
+    with pytest.raises(HackRFValueError, match="--segment"):
+        _run_cli(["rx", "-f", "100M", "-o", "-", "--segment", "1"])
+
+
 def test_rx_to_stdout_strict_catches_a_short_stream(cli_env, working_transfer, capsysbinary):
     from hackrfpy.exceptions import HackRFDeviceError
     working_transfer(honor_n=False, write_samples=1000)     # tool stops early
@@ -650,10 +680,26 @@ MULTI_INFO = open(os.path.join(os.path.dirname(__file__), "fixtures",
      ["--max2837", "-r"]),
     (["operacake", "--", "-h"], None, ["-h"]),
     (["operacake"], None, []),
+    (["--tools-dir=T", "clock", "--serial=abc", "-a"], "abc", ["-a"]),
 ])
 def test_passthrough_args_reach_the_tool(argv, serial, tool_args):
     a = cli.HackRFCLI(argv).getArgs()
     assert a.tool_args == tool_args and getattr(a, "serial", None) == serial
+
+
+def test_passthrough_help_is_hrfs_own(capsys):
+    for flag in ("-h", "--help"):
+        with pytest.raises(SystemExit) as exc:
+            cli.HackRFCLI(["clock", flag])
+        assert exc.value.code == 0
+        assert "hrf clock -- -h" in " ".join(capsys.readouterr().out.split())
+
+
+def test_tools_dir_after_a_spiflash_action():
+    a = cli.HackRFCLI(["spiflash", "read", "x.bin", "--tools-dir", "T"]).getArgs()
+    assert a.tools_dir == "T"
+    a = cli.HackRFCLI(["--tools-dir", "T", "spiflash", "reset"]).getArgs()
+    assert a.tools_dir == "T"
 
 
 def test_passthrough_dry_runs(cli_env, capsys):
@@ -707,20 +753,84 @@ def test_cpldjtag_gates(cli_env, tmp_path, capsys):
     _write_tool(cli_env.tools, "hackrf_cpldjtag", emit="CPLD done\n")
     img = tmp_path / "default.xsvf"
     img.write_bytes(b"\x00" * 4)
-    with pytest.raises(SystemExit):                          # no board selection
-        cli.HackRFCLI(["cpldjtag", str(img), "--serial", "abc"])
     with pytest.raises(HackRFValueError, match="brick"):
         _run_cli(["cpldjtag", str(img)])
     _run_cli(["cpldjtag", str(img), "--confirm"])
     assert "CPLD done" in capsys.readouterr().out
     _write_tool(cli_env.tools, "hackrf_info", emit=MULTI_INFO)
-    with pytest.raises(HackRFValueError, match="connect only the board"):
+    with pytest.raises(HackRFValueError, match="pass --serial"):
         _run_cli(["cpldjtag", str(img), "--confirm"])
+    capsys.readouterr()
+    _run_cli(["cpldjtag", str(img), "--serial", "abc", "--print-cmd"])
+    assert capsys.readouterr().out.split()[1:3] == ["-d", "abc"]
 
 
-def test_library_cpldjtag_refuses_a_serial_it_cannot_honour(stub_device, tmp_path):
-    h = stub_device(cpldjtag={})
-    h.serial = "abc"
-    with pytest.raises(HackRFValueError, match="can't select a board"):
-        h.cpldjtag(str(tmp_path / "x.xsvf"), confirm=True)
-    assert h.cpldjtag("x.xsvf", print_cmd=True) is None      # dry run still fine
+SLOW_FLASH = """
+import sys, time
+log = open({log!r}, "a")
+log.write("started\\n"); log.flush()
+time.sleep(1.5)
+log.write("finished\\n"); log.close()
+print("Writing done")
+"""
+
+
+@pytest.mark.parametrize("tool, argv", [
+    ("hackrf_spiflash", ["spiflash", "write"]), ("hackrf_cpldjtag", ["cpldjtag"])])
+def test_ctrl_c_does_not_stop_a_firmware_write(cli_env, tmp_path, monkeypatch,
+                                               capsys, tool, argv):
+    log = tmp_path / "flash.log"
+    # the real thing: an interpreter running a slow "flash", with the first
+    # wait for it broken by Ctrl-C
+    script = tmp_path / "slow.py"
+    script.write_text(SLOW_FLASH.format(log=str(log)))
+    real_popen, waits = cli_core.subprocess.Popen, []
+
+    class Popen(real_popen):
+        def __init__(self, args, **k):
+            self._flash = tool in str(args[0])
+            if self._flash:
+                args = [sys.executable, str(script)]
+            super().__init__(args, **k)
+
+        def communicate(self, *a, **k):
+            if self._flash and not waits:
+                waits.append(1)
+                raise KeyboardInterrupt
+            return super().communicate(*a, **k)
+
+    monkeypatch.setattr(cli_core.subprocess, "Popen", Popen)
+    _write_tool(cli_env.tools, tool)
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(b"\x00" * 4)
+    _run_cli([*argv, str(fw), "--confirm"])
+    assert waits and log.read_text().split() == ["started", "finished"]
+    got = capsys.readouterr()
+    assert "Writing done" in got.out and "don't unplug" in got.err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups; on Windows "
+                    "every tool already runs in its own group")
+def test_terminal_ctrl_c_never_reaches_a_firmware_write(cli_env, tmp_path):
+    import signal
+    import subprocess
+    import time
+    log = tmp_path / "flash.log"
+    tool = os.path.join(cli_env.tools, "hackrf_spiflash")
+    with open(tool, "w") as f:
+        f.write(f"#!{sys.executable}\n" + SLOW_FLASH.format(log=str(log)))
+    os.chmod(tool, 0o755)
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(b"\x00" * 4)
+    p = subprocess.Popen([sys.executable, "-m", "hackrfpy.cli", "--tools-dir",
+                          cli_env.tools, "spiflash", "write", str(fw), "--confirm"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    deadline = time.monotonic() + 20
+    while not log.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.2)
+    os.killpg(p.pid, signal.SIGINT)              # what a terminal does
+    out, err = p.communicate(timeout=20)
+    assert log.read_text().split() == ["started", "finished"]
+    assert p.returncode == 0 and "still writing firmware" in err + out

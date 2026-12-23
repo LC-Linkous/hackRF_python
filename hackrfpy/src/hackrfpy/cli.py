@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 from datetime import datetime, timezone
 from typing import Any, Sequence
@@ -149,24 +150,34 @@ def _loss_summary(stats: dict[str, Any] | None) -> str:
     return text
 
 
+_WINDOWS = os.name == "nt"
 PASSTHROUGH = ("clock", "operacake", "debug")
 _OWN_FLAGS = {"--print-cmd": 0, "-v": 0, "--verbose": 0, "--serial": 1,
               "--tools-dir": 1}
+
+
+def _own_flag_len(token: str) -> int:
+    # how many tokens one of hrf's own options takes up; 0 = not one of ours
+    name, eq, _ = token.partition("=")
+    if name not in _OWN_FLAGS or (eq and not _OWN_FLAGS[name]):
+        return 0
+    return 1 if eq else 1 + _OWN_FLAGS[name]
 
 
 def _split_passthrough(argv: list[str]) -> list[str]:
     # For clock/operacake/debug, everything after hrf's own leading options
     # belongs to the tool, including things that look like options (-r, -o).
     # Insert "--" there so argparse doesn't try to read them as hrf's.
+    # A leading -h is hrf's own help, which says how to get the tool's.
     i = 0
-    while i < len(argv) and argv[i] == "--tools-dir":
-        i += 2
+    while i < len(argv) and argv[i].partition("=")[0] == "--tools-dir":
+        i += _own_flag_len(argv[i])
     if i >= len(argv) or argv[i] not in PASSTHROUGH:
         return argv
     j = i + 1
-    while j < len(argv) and argv[j] in _OWN_FLAGS:
-        j += 1 + _OWN_FLAGS[argv[j]]
-    if j < len(argv) and argv[j] != "--":
+    while j < len(argv) and _own_flag_len(argv[j]):
+        j += _own_flag_len(argv[j])
+    if j < len(argv) and argv[j] not in ("--", "-h", "--help"):
         argv = argv[:j] + ["--"] + argv[j:]
     return argv
 
@@ -182,17 +193,24 @@ def _show(res: Any) -> None:
         print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
 
 
-def _check_flash_target(h: HackRF, firmware: str, what: str,
-                        can_select: bool = True) -> None:
+def _check_flash_target(h: HackRF, firmware: str, what: str) -> None:
     # Before anything that writes firmware: the image exists, and it's
     # unambiguous which board gets it.
     if not os.path.isfile(firmware) or os.path.getsize(firmware) == 0:
         raise HackRFValueError(f"{what}: {firmware!r} is missing or empty")
     boards = h.detect().get("boards") or []
-    if len(boards) > 1 and (not can_select or not h.serial):
-        how = ("connect only the board to program" if not can_select
-               else "pass --serial to choose one")
-        raise HackRFValueError(f"{what}: {len(boards)} boards are connected; {how}")
+    if len(boards) > 1 and not h.serial:
+        raise HackRFValueError(f"{what}: {len(boards)} boards are connected; "
+                               f"pass --serial to choose one")
+
+
+def _confirmed_flash(h: HackRF, args: argparse.Namespace, what: str) -> None:
+    # the tools print nothing we can show until they finish, so say what's going on
+    if args.print_cmd or not args.confirm:
+        return                       # dry run, or the library is about to refuse
+    _check_flash_target(h, args.firmware, what)
+    print(f"[*] writing {args.firmware}; don't unplug the board. Ctrl-C is "
+          f"ignored until it finishes.", file=sys.stderr)
 
 
 def _run_until_interrupted(h: HackRF, proc: Any, args: argparse.Namespace,
@@ -222,10 +240,20 @@ def _run_until_interrupted(h: HackRF, proc: Any, args: argparse.Namespace,
     print(f"[*] stopped: {size} samples in {args.out}", file=sys.stderr)
 
 
+def _reader_gone(e: OSError) -> bool:
+    # Writing to a pipe whose reader has left: EPIPE, except that the Windows C
+    # runtime reports it as EINVAL.
+    return (isinstance(e, BrokenPipeError)
+            or (_WINDOWS and e.errno == errno.EINVAL))
+
+
 def _rx_to_stdout(h: HackRF, args: argparse.Namespace) -> None:
     # Raw int8 I/Q on stdout, for piping. Goes through the library's stream
     # path, so on Windows the newline translation is undone first. Everything
     # else (warnings, counters) goes to stderr so the stream stays clean.
+    if args.segment_secs:
+        raise HackRFValueError("--segment writes numbered files, so it can't be "
+                               "combined with -o -")
     n = args.num_samples
     if n is None and args.duration is not None:
         n = int(args.duration * args.sample_rate)
@@ -251,7 +279,9 @@ def _rx_to_stdout(h: HackRF, args: argparse.Namespace) -> None:
                 if n is not None and sent >= n:
                     break
             out.flush()
-        except BrokenPipeError:
+        except OSError as e:
+            if not _reader_gone(e):
+                raise
             # the reader went away (e.g. `| head -c`): normal for a pipe
             closed = True
             try:
@@ -449,13 +479,14 @@ class HackRFCLI:
                         help="required: you are certain")
         sp.add_argument("--print-cmd", dest="print_cmd", action="store_true")
         sp.add_argument("-v", "--verbose", action="store_true")
+        sp.add_argument("--serial", help="select a board by serial number")
 
         # presets
         sp = sub.add_parser("presets", help="list band presets")
 
         # --tools-dir is accepted after the subcommand too (hrf rx --tools-dir
         # ...); SUPPRESS keeps a value given before the subcommand
-        for p in sub.choices.values():
+        for p in (*sub.choices.values(), *fl.choices.values()):
             p.add_argument("--tools-dir", dest="tools_dir",
                            default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
@@ -632,15 +663,12 @@ class HackRFCLI:
             elif args.flash_action == "reset":
                 _show(h.spiflash_reset(print_cmd=args.print_cmd))
             else:
-                if not args.print_cmd:
-                    _check_flash_target(h, args.firmware, "spiflash write")
+                _confirmed_flash(h, args, "spiflash write")
                 _show(h.spiflash_write(args.firmware, confirm=args.confirm,
                                        print_cmd=args.print_cmd))
 
         elif name == "cpldjtag":
-            if not args.print_cmd:
-                _check_flash_target(h, args.firmware, "cpldjtag",
-                                    can_select=False)
+            _confirmed_flash(h, args, "cpldjtag")
             _show(h.cpldjtag(args.firmware, confirm=args.confirm,
                              print_cmd=args.print_cmd))
 

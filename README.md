@@ -41,12 +41,14 @@ The primary GitHub: [https://github.com/LC-Linkous/hackRF_python](https://github
     * [Detecting and Identifying Hardware](#detecting-and-identifying-hardware)
     * [Device Info](#device-info)
     * [Bounded Capture to a File](#bounded-capture-to-a-file)
+    * [Checking a Capture for Lost Samples](#checking-a-capture-for-lost-samples)
     * [In-Memory Capture (no file)](#in-memory-capture-no-file)
     * [Live Streaming with Clean Shutdown](#live-streaming-with-clean-shutdown)
     * [Spectrum Sweep](#spectrum-sweep)
     * [Scan-then-Capture Pipeline](#scan-then-capture-pipeline)
     * [Transmitting](#transmitting)
     * [Reading Recordings Back](#reading-recordings-back)
+    * [Diagnostics and Checking Tools](#diagnostics-and-checking-tools)
     * [Sample Data (no board required)](#sample-data-no-board-required)
     * [Runnable Examples](#runnable-examples)
 * [Method Reference](#method-reference)
@@ -143,7 +145,7 @@ Only the command line tools are required. (`hackrf_info`, `hackrf_transfer`, `ha
 * **macOS:** `brew install hackrf`.
 * **Windows:** Great Scott Gadgets publishes the tools as CI build artifacts for some workflow runs. You do **not** need GNU Radio, SoapySDR, or a full SDR distribution. If you have radioconda installed, then you have the binaries, and GNU Radio and a full conda environment you don't need for this library. Download the prebuilt `hackrf-tools` from the [Great Scott Gadgets github](https://github.com/greatscottgadgets/hackrf) (or via a package manager that provides them). 
 
-    1. Open the [Actions tab](https://github.com/greatscottgadgets/hackrf/actions) of the HackRF repo.
+    1. Sign in to GitHub (artifact downloads need it) and open the [Actions tab](https://github.com/greatscottgadgets/hackrf/actions) of the HackRF repo.
     2. Click a recent successful workflow run (one with a green check).
     3. Under **Artifacts** on the run page (files at the bottom of the page, link at the top), download the Windows build — a zipped folder of the binaries.
     4. Unzip it, then either add the folder to your `PATH` or pass it as `HackRF(tools_dir=r"C:\path\to\hackrf-tools")`. The library resolves `hackrf_transfer.exe` etc. by extension, so a bare-name `PATH` entry is not required.
@@ -154,7 +156,7 @@ Verify the install before scripting:
 hackrf_info
 ```
 
-If that prints a board (or at least runs), the binaries are reachable. If it is not on your `PATH`, use `tools_dir` (Python) or `[tools].dir` in config.
+If that prints a board (or at least runs), the binaries are reachable. If it is not on your `PATH`, use `HackRF(tools_dir=...)` in Python, `hrf --tools-dir` on the command line, or set the `HACKRFPY_TOOLS_DIR` environment variable, which both read.
 
 ### Linux Setup (Debian)
 
@@ -170,7 +172,7 @@ sudo usermod -aG plugdev "$USER"
 hackrf_info          # must work without sudo before going further
 ```
 
-The Python environment is identical to Windows (`uv sync`, then run everything through `uv run`). Without a board, the hardware-marked tests self-skip while the `needs_tools` tests run, because the binaries are on `PATH`; with a board attached, everything runs. The verification sequence — the same run that verified Linux on 2026-09-19 — is:
+The Python environment is identical to Windows (`uv sync`, then run everything through `uv run`). Without a board, the hardware-marked tests self-skip and everything else runs against stub binaries; with a board attached, the hardware tests run too. The verification sequence — the same run that verified Linux on 2026-09-19 — is:
 
 ```bash
 uv run pytest -q                          # full suite, hardware included
@@ -226,8 +228,12 @@ hackRF_python/                  repo root (this README, CITATION, etc.)
 │   │       ├── exceptions.py   typed exception hierarchy
 │   │       ├── presets.py      band presets (user convenience)
 │   │       ├── sigmf.py        SigMF sidecar write/read
+│   │       ├── transfer_stats.py  overrun/statistics parser (hackrf_transfer -B)
 │   │       ├── cli.py          the `hrf` command-line shell
 │   │       ├── _stream_ctx.py  context manager for live streams
+│   │       ├── _receiver.py    PersistentReceiver (open_receiver)
+│   │       ├── _newlines.py    Windows stdout newline repair
+│   │       ├── _host.py        typing protocol shared by the mixins
 │   │       ├── py.typed
 │   │       └── _commands/
 │   │           ├── capture.py    CaptureMixin (hackrf_transfer -r)
@@ -251,9 +257,13 @@ hackRF_python/                  repo root (this README, CITATION, etc.)
 │   │   ├── collect_sample_data.py   real sample-data collector (read-only)
 │   │   ├── fm_demod_to_wav.py       capture -> audible WAV (downstream demo)
 │   │   └── sample_data/             committed real recordings + SigMF + README
+│   ├── tools/                    receive-only diagnostics and checking scripts
 │   └── tests/
 │       ├── conftest.py           cross-platform stub-binary factory
+│       ├── collect_real_data.py  freezes real tool output as fixtures
 │       ├── fixtures/             frozen hackrf_info / sweep / iq samples
+│       ├── fm_reference/         reference FM captures and demodulated audio
+│       ├── realtool/             builds the real hackrf_transfer for CI
 │       └── test_*.py
 ```
 
@@ -312,7 +322,7 @@ The suite is split into hardware-free tests and tests marked `@pytest.mark.hardw
 
 **A note on cross-platform coverage:** the process-lifecycle tests (the riskiest code) use **cross-platform stub binaries**, not bash scripts, so they run on Windows, which is the platform this library targets. Stubs are generated by a factory in `conftest.py` that writes a small Python program plus a launcher (`.bat` on Windows, a shebang'd file on POSIX). The Windows interrupt path (`CTRL_BREAK_EVENT`, used to stop a running `hackrf_transfer`) is tested explicitly: `tests/test_interrupt_clean.py` asserts the interrupt signal itself arrives (not the terminate escalation) and that the child's final flush survives into the result, and `tests/test_deadman.py` proves a hard-killed parent cannot orphan a child. Run `pytest tests/test_lifecycle_xplat.py tests/test_interrupt_clean.py tests/test_deadman.py` on Windows to prove the reap/stop machinery before attaching hardware.
 
-**Hardware-validated parsing.** The parsers (`parse_info`, `parse_sweep_line`, IQ decode) are tested against included sample data in `tests/fixtures/*_real.*`. Data can be collected from real hardware with `tests/test_real_output.py`.
+**Hardware-validated parsing.** The parsers (`parse_info`, `parse_sweep_line`, IQ decode) are tested against included sample data in `tests/fixtures/*_real.*`. The tests are in `tests/test_real_output.py`; to collect data from your own board, run `uv run python tests/collect_real_data.py`.
 
 
 ## Error Handling
@@ -455,7 +465,7 @@ print(params["lna"])            # 24 (snapped from 30)
 
 ### Live Streaming with Clean Shutdown
 
-Stream decoded blocks as they arrive, with a context manager that guarantees the receiving `hackrf_transfer` is reaped on exit.(including a Ctrl-C out of the loop).
+Stream decoded blocks as they arrive, with a context manager that guarantees the receiving `hackrf_transfer` is reaped on exit (including a Ctrl-C out of the loop).
 
 ```python
 from hackrfpy import HackRF
@@ -531,7 +541,7 @@ h.transmit(433.92e6, 8e6, "signal.iq", txvga=20)
 h.transmit(433.92e6, 8e6, "beacon.iq", repeat=True, max_duration=30.0)
 ```
 
-`max_duration` stops the child on schedule from within the process. Beneath it sit two more safety tiers: an `atexit` backstop that reaps live handles on normal interpreter exit, and an **OS dead-man** for the deaths `atexit` cannot see — on Linux the child sets `PR_SET_PDEATHSIG` to SIGINT (the clean flush path) so the kernel ends it the moment the parent dies, and on Windows the child runs inside a Job Object with `KILL_ON_JOB_CLOSE`, so even a `kill -9` / TerminateProcess of the parent cannot leave a transmitter on the air (power loss takes the device down with the host anyway). Both paths are covered by `tests/test_deadman.py` with a real parent hard-kill.
+`max_duration` stops the child on schedule from within the process. Beneath it sit two more safety tiers: an `atexit` backstop that reaps live handles on normal interpreter exit, and an **OS dead-man** for the deaths `atexit` cannot see — on Linux the child sets `PR_SET_PDEATHSIG` to SIGINT (the clean flush path) so the kernel ends it the moment the parent dies, and on Windows the child runs inside a Job Object with `KILL_ON_JOB_CLOSE`, so even a `kill -9` / TerminateProcess of the parent cannot leave a transmitter on the air (power loss takes the device down with the host anyway). macOS has no equivalent, so there only `max_duration` and the `atexit` backstop apply. The Linux and Windows paths are covered by `tests/test_deadman.py` with a real parent hard-kill.
 
 ### Reading Recordings Back
 
@@ -556,7 +566,7 @@ fc = meta["captures"][0]["core:frequency"]
 ### Sample Data (no board required)
 
 Real recordings have been included under `examples/sample_data/` so the library basics can be tested without hardware. Each
-`.iq` is interleaved int8 I/Q with a `.sigmf-meta` sidecar, plus sweep CSVs. The README in `examples/sample_data/` notes the firmware/tools that produced the data.
+`.iq` is interleaved int8 I/Q with a `.sigmf-meta` sidecar, plus sweep CSVs. The paths below are relative to the `hackrfpy/` project directory. The README in `examples/sample_data/` notes the firmware/tools that produced the data.
 
 ```python
 from hackrfpy import load_iq, read_sigmf_meta
@@ -704,12 +714,12 @@ with h.open_receiver(100e6, 8e6) as rx:
 #### `info`
 * **Builds:** `hackrf_info`
 * **Signature:** `info(raw=False, print_cmd=False)`
-* **Returns:** a parsed dict (`{library: {...}, boards: [...]}`) by default, or verbatim text if `raw=True`. Alias: `get_info`.
+* **Returns:** a parsed dict (`{library: {...}, boards: [...], warnings: [...]}`) by default, or verbatim text if `raw=True`. Alias: `get_info`.
 
 #### `detect`
 * **Builds:** `hackrf_info` (then interprets it)
 * **Signature:** `detect()`
-* **Returns:** an autodetection/identification report dict: `found` (a board enumerated), `ready` (≥1 confirmed HackRF with usable tooling), `count`, `boards` (each with `index`, `serial`, `name`, `firmware`, `is_hackrf`, `firmware_stale`), `tools_version`, `libhackrf_version`, `multiple` (more than one board → disambiguate with `serial=`), and `problem`.
+* **Returns:** an autodetection/identification report dict: `found` (a board enumerated), `ready` (≥1 confirmed HackRF with usable tooling), `count`, `boards` (each with `index`, `serial`, `name`, `firmware`, `is_hackrf`, `firmware_stale`), `tools_version`, `libhackrf_version`, `multiple` (more than one board → disambiguate with `serial=`), `warnings` (free-text notes from the tool, e.g. other devices sharing the USB bus), and `problem`.
 * **Notes:** the HackRF is **not** a serial device — there are no COM ports to scan — so "detection" means running `hackrf_info`, confirming each board identifies as a HackRF, and reporting firmware/identity. **Never raises for "no board"** (that's a normal result you inspect); only raises if `hackrf_info` can't run at all. This is the analog of a serial-port autodetect for a non-serial device.
 
 #### `identify`
@@ -722,7 +732,7 @@ with h.open_receiver(100e6, 8e6) as rx:
 
 #### `features`
 * **Signature:** `features(tool_version=None, firmware_version=None)`
-* **Returns:** capability flags (`stdout_streaming`, `sweep_num_sweeps`, `bias_tee`) derived from the version strings. The firmware version (e.g. `2024.02.1`) is the reliable signal; the tools version is often a git hash. Probes the device if neither is passed. Lets callers gate behavior on tool capability instead of re-deriving it per call.
+* **Returns:** capability flags (`stdout_streaming`, `sweep_num_sweeps`, `bias_tee`) derived from the version strings, plus the versions themselves (`tool_version`, `firmware_version`, `version_known`, `is_git_build`). The firmware version (e.g. `2024.02.1`) is the reliable signal; the tools version is often a git hash. Probes the device if neither is passed. Lets callers gate behavior on tool capability instead of re-deriving it per call.
 
 #### `from_device` (classmethod)
 * **Signature:** `HackRF.from_device(*, tools_dir=None, verbose=False, serial=None)`
@@ -730,7 +740,7 @@ with h.open_receiver(100e6, 8e6) as rx:
 
 ### Device Management (advanced)
 
-These wrap the less-common tools. The firmware-writing operations are **brick-guarded** (for lack of a better term). They refuse unless `confirm=True` is passed explicitly, because a bad image or interrupted write can permanently disable the board.
+These wrap the less-common tools. The firmware-writing operations are **brick-guarded** (for lack of a better term). They refuse unless `confirm=True` is passed explicitly, because a bad image or interrupted write can leave the board unbootable until it is recovered in DFU mode.
 
 The goal here is **full scripting access**: even where the library doesn't model every flag of a tool, the wrapping method forwards arbitrary arguments so nothing on the device is unreachable from Python.
 
@@ -773,13 +783,13 @@ Note that `-r` requires a clock number (e.g. `-r 3`); calling `clock("-r")` alon
 
 * **Builds:** `hackrf_debug <args...>`
 * **Signature:** `debug(*args, print_cmd=False)`
-* **Full passthrough.** Low-level read/write of the radio's chip registers (MAX2837, Si5351C, RFFC5071) for debugging and advanced configuration. **Use with care:** writing registers can put the radio in an undefined state. Read access is harmless; write access is your responsibility.
+* **Full passthrough.** Low-level read/write of the radio's chip registers (MAX2837, Si5351C, RFFC5072) for debugging and advanced configuration. **Use with care:** writing registers can put the radio in an undefined state. Read access is harmless; write access is your responsibility.
 
 ```python
 h = HackRF()
 h.debug("--si5351c", "-n", "0", "-r")     # read Si5351C register 0
 h.debug("--max2837", "-r")                # dump MAX2837 registers
-h.debug("--rffc5071", "-r")               # dump RFFC5071 registers
+h.debug("--rffc5072", "-r")               # dump RFFC5072 registers
 ```
 
 #### SPI flash and CPLD — `spiflash_*`, `cpldjtag`
@@ -798,7 +808,7 @@ h.spiflash_read("backup.bin")                       # dump current firmware
 h.spiflash_write("new_firmware.bin", confirm=True)  # flash (guarded)
 ```
 
-The `confirm=True` requirement exists because flashing firmware is the single most dangerous operation in the library: a bad image, an interrupted write, or unstable power can leave the board unbootable. The guard fires *before* any subprocess runs, so a forgotten `confirm` costs you nothing.
+The `confirm=True` requirement exists because flashing firmware is the single most dangerous operation in the library: a bad image, an interrupted write, or unstable power can leave the board unbootable. The guard fires *before* any subprocess runs, so a forgotten `confirm` costs you nothing. Once a write has started, Ctrl-C is ignored until it finishes. With several boards connected, choose one with `HackRF(serial=...)`; without it, the tool writes to whichever board it opens first. `cpldjtag` is only needed for firmware older than 2021.03.1.
 
 ### Decoding and File Helpers
 
@@ -840,14 +850,14 @@ The key property: the **same physical signal reads the same `relative_power_db` 
 
 ## Device Capability Coverage
 
-Great Scott Gadgets ships eight `hackrf-tools` binaries. This library wraps all eight. Not all eight are needed by the average device user.
+Great Scott Gadgets ships nine `hackrf-tools` binaries (eight before 2024.02.1). This library wraps all of them except `hackrf_biast`; see [Not wrapped](#not-wrapped). The average device user doesn't need them all.
 
 | Binary | Wrapped by | Coverage |
 |---|---|---|
 | `hackrf_info` | `info`, `get_info`, `detect`, `identify`, `from_device` | Full — parsed + raw, plus autodetect/identify. |
 | `hackrf_transfer` (RX) | `capture`, `capture_array`, `capture_stream`, `rx`, … | Full. |
 | `hackrf_transfer` (TX) | `transmit`, `tx`, `transmit_file`, `transmit_cw` | Full, including CW signal-source mode (`-c`). |
-| `hackrf_sweep` | `sweep`, `sweep_collect`, `sweep_stream`, `sweep_to_file` | Full — text generator plus binary/inverse-FFT file output (`-B`/`-I`). |
+| `hackrf_sweep` | `sweep`, `sweep_collect`, `sweep_stream`, `sweep_passes`, `monitor_frequencies`, `sweep_to_file` | Full — text generator plus binary/inverse-FFT file output (`-B`/`-I`). |
 | `hackrf_clock` | `clock(*args)` | Passthrough — any `hackrf_clock` argument. |
 | `hackrf_operacake` | `operacake(*args)`, `operacake_list` | Passthrough — any Opera Cake argument. |
 | `hackrf_spiflash` | `spiflash_read`, `spiflash_write`, `spiflash_reset` | Read / write / reset; write is brick-guarded. |
@@ -862,7 +872,7 @@ Great Scott Gadgets ships eight `hackrf-tools` binaries. This library wraps all 
 h = HackRF()
 h.operacake_list()                       # hackrf_operacake -l
 h.operacake("-m", "frequency", "-f", "0:100:500")
-h.clock("-r")                            # hackrf_clock -r
+h.clock("-a")                            # hackrf_clock -a (all clocks)
 h.debug("--si5351c", "-n", "0", "-r")    # read a register
 ```
 
@@ -875,6 +885,7 @@ The handful of flags that don't fit the main capture/sweep paths each have a ded
 
 ### Not wrapped
 
+* `hackrf_biast` (added in 2024.02.1) — sets when the board's bias tee turns on by default. To power the antenna port for one capture, scan or transmit, use `bias_tee=True` or `hrf ... --bias-tee`.
 * `hackrf_transfer -H` (hardware sync / wait-for-trigger) — a multi-device synchronization feature outside the single-device model here.
 * The exact flag set of `clock`/`operacake`/`debug` is version-dependent; the library forwards whatever you pass but doesn't validate it against your tools version.
 
@@ -911,7 +922,7 @@ hrf sweep --f-min 88M --f-max 108M -o fm.bin -B
 hrf monitor 98.1M 103.7M -d 10    # power over time via one sweep
 hrf scan 98.1M 433.92M -n 262144  # per-frequency capture power (dBFS)
 hrf scan 98.1M 433.92M --buffer-stats                 # ...and overruns per frequency
-hrf scan 1.575G --bias-tee --bw 1.75M                  # powered antenna, narrow filter
+hrf scan 1.575G --bias-tee --bw 1.75M                 # powered antenna, narrow filter
 
 # transmit (TX mode required)
 hrf mode tx
@@ -928,10 +939,10 @@ hrf debug --si5351c -n 0 -r       # hackrf_debug: read a register (advanced)
 hrf spiflash read backup.bin      # copy the firmware flash to a file
 hrf spiflash reset                # reboot the board
 hrf spiflash write hackrf_one_usb.bin --confirm   # flash firmware (see below)
-hrf cpldjtag hackrf_cpld_default.xsvf --confirm   # old firmware only
+hrf cpldjtag default.xsvf --confirm   # only for firmware older than 2021.03.1
 ```
 
-`hrf spiflash write` and `hrf cpldjtag` refuse to run without `--confirm`, because an interrupted write or the wrong image can leave the board needing DFU recovery. They also stop if the image file is missing or empty, or if several boards are connected and the target is ambiguous: give `spiflash write` a `--serial`, and for `cpldjtag` (which can't choose a board) connect only the one to program. Take a `hrf spiflash read` backup first. `--print-cmd` shows the command without any of these checks. For `clock`, `operacake` and `debug`, put hrf's own options (`--serial`, `--print-cmd`, `-v`) before the tool's.
+`hrf spiflash write` and `hrf cpldjtag` refuse to run without `--confirm`, because an interrupted write or the wrong image can leave the board needing DFU recovery. They also stop if the image file is missing or empty, or if several boards are connected and no `--serial` says which one. Once a write has started, Ctrl-C is ignored until it finishes. Take a `hrf spiflash read` backup first. `--print-cmd` shows the command without any of these checks. For `clock`, `operacake` and `debug`, put hrf's own options (`--serial`, `--print-cmd`, `-v`) before the tool's.
 
 `hrf rx` with neither `-n` nor `-d` records until Ctrl-C, then stops `hackrf_transfer` cleanly and writes the sidecar. `-o -` sends raw int8 I/Q to stdout instead of a file, for piping into another program; on Windows it goes through the same newline repair as the library's stream paths, and all messages go to stderr. `hrf tx -R` needs `--max-duration` (or `-d`/`-n`), just as `hrf tx --cw` needs `-d`.
 
@@ -939,7 +950,7 @@ If the `hackrf_*` tools aren't on your PATH (common on Windows), pass `--tools-d
 
 On `rx` and `scan`, `--buffer-stats` reports overruns (samples the board lost because the computer fell behind) and `--strict` turns them, or a capture shorter than asked for, into a non-zero exit. `rx` also takes `--no-hash` to leave the sha256 out of the sidecar and `--meta KEY=VALUE` (repeatable) to add your own sidecar fields.
 
-Most commands accept `--print-cmd` to print the underlying `hackrf_*` command without running it, `--force` to downgrade range rejects to warnings, `--serial` to select a board, and `-v/--verbose`. Frequencies accept unit suffixes (`433.92M`, `1.09G`).
+`--print-cmd` prints the underlying `hackrf_*` command without running it (`info`, `rx`, `tx`, `sweep` and the device-management commands). `--force` downgrades range rejects to warnings (`rx`, `tx`, `sweep`, `monitor`, `scan`). `--serial` selects a board on every command that uses just one (`info` and `detect` list them all), and most commands take `-v/--verbose`; `hrf <command> -h` lists a command's options. Frequencies accept unit suffixes (`433.92M`, `1.09G`).
 
 
 ## Library Development

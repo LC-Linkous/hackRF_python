@@ -48,15 +48,8 @@ class DeviceMixin(HostOps):
             raise HackRFValueError(
                 "cpldjtag flashes the CPLD and can brick the board. "
                 "Pass confirm=True if you are certain.")
-        if self.serial and not print_cmd:
-            # hackrf_cpldjtag has no -d: it programs whichever board it opens
-            # first, so honouring serial= silently is impossible
-            raise HackRFValueError(
-                "hackrf_cpldjtag can't select a board by serial; it programs "
-                "the first one it finds. Connect only the board to program "
-                "and leave serial unset.")
         return self._run(["cpldjtag", "-x", firmware], mode="blocking",
-                         text=True, print_cmd=print_cmd)
+                         text=True, print_cmd=print_cmd, uninterruptible=True)
 
     # ---- spiflash (firmware) ----
     def spiflash_write(self, firmware: str, *, confirm: bool = False,
@@ -64,7 +57,7 @@ class DeviceMixin(HostOps):
         """Write SPI flash firmware (MOST DANGEROUS; requires confirm=True).
 
         A bad image can brick the board until DFU recovery. print_cmd dry-runs
-        without the confirm gate.
+        without the confirm gate. Ctrl-C does not stop a write in progress.
         """
         # Writing firmware. The single most dangerous operation in the library.
         if not confirm and not print_cmd:
@@ -73,7 +66,7 @@ class DeviceMixin(HostOps):
                 "board if interrupted or given a bad image. Pass confirm=True "
                 "only with a verified firmware .bin and stable power.")
         return self._run(["spiflash", "-w", firmware], mode="blocking",
-                         text=True, print_cmd=print_cmd)
+                         text=True, print_cmd=print_cmd, uninterruptible=True)
 
     def spiflash_read(self, out: str, length: int | None = None,
                       print_cmd: bool = False) -> Any:
