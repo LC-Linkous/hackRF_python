@@ -15,7 +15,7 @@
 #
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
 
 import time
@@ -118,24 +118,41 @@ def test_capture_array_returns_exact_count():
 
 
 @pytest.mark.hardware
-def test_bounded_pipe_delivers_exactly_the_requested_bytes():
-    """Decides whether the Windows pipe corruption is newline translation.
+def test_pipe_bytes_and_newline_repair():
+    """The raw `-r -` pipe, and the library's repaired stream, byte for byte.
 
-    hackrf_transfer never switches stdout to binary mode, so on Windows the C
-    runtime should turn every 0x0A byte of `-r -` into 0x0D 0x0A. Each extra
-    byte swaps I and Q from there on. Needs no station: with -n the size is
-    known, and extra bytes cannot come from lost samples.
+    On Windows, hackrf_transfer writes stdout in text mode: every 0x0A byte
+    arrives as 0x0D 0x0A. So the raw pipe must be either exact, or exactly
+    that translation; capture_array, which repairs it, must come out clean
+    either way. That can only be judged when 0x0A bytes occur, which needs
+    signal: so 10 Msps with high gain, and a skip (not a pass) when too few
+    turn up. With -n the length is known, so extra bytes can't be lost samples.
     """
     h = HackRF()
-    n = 2_000_000
-    raw = b"".join(h._run(["transfer", "-r", "-", "-f", RX_FREQ, "-s", RX_RATE,
-                           "-l", 32, "-g", 28, "-n", n], mode="stream"))
-    a = np.frombuffer(raw, dtype=np.uint8)
-    lf = np.flatnonzero(a[1:] == 0x0A) + 1
-    after_cr = float(np.mean(a[lf - 1] == 0x0D)) if lf.size else 0.0
-    assert len(raw) == 2 * n, (
-        f"{len(raw) - 2 * n:+d} bytes; {after_cr:.1%} of 0x0A bytes follow a "
-        f"0x0D (a few % is normal, 100% means newline translation)")
+    rate, n, gains = 10_000_000, 2_000_000, {"lna": 32, "vga": 40}
+    raw = b"".join(h._run(["transfer", "-r", "-", "-f", RX_FREQ, "-s", rate,
+                           "-l", gains["lna"], "-g", gains["vga"], "-n", n],
+                          mode="stream"))
+    lf = raw.count(b"\n")
+    if lf < 100:
+        pytest.skip(f"inconclusive: only {lf} 0x0A bytes in the raw pipe; "
+                    "connect an antenna or tune RX_FREQ to a strong signal")
+    translated = len(raw) != 2 * n
+    if translated:
+        assert raw.count(b"\r\n") == lf, (
+            f"{len(raw) - 2 * n:+d} bytes, but not every 0x0A follows a 0x0D: "
+            "wrong length for some other reason")
+        assert len(raw.replace(b"\r\n", b"\n")) == 2 * n
+
+    iq = h.capture_array(RX_FREQ, rate, n, **gains)
+    data = h.encode_iq(iq)
+    assert len(iq) == n
+    lf2 = data.count(b"\n")
+    if lf2 >= 100:
+        # chance level is a few percent; translation left in would be 100%
+        assert data.count(b"\r\n") < 0.5 * lf2, "newline translation left in"
+    if translated:
+        assert h.last_newline_repair["translated"] is True
 
 
 @pytest.mark.hardware

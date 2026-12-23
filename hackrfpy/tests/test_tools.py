@@ -50,6 +50,21 @@ def test_check_recording_on_reference_captures(capsys):
     assert "no newline translation" in out
 
 
+SAMPLE_DATA = os.path.join(os.path.dirname(TOOLS), "examples", "sample_data")
+
+
+def test_sample_data_is_present_and_intact(capsys):
+    # the README's "Sample Data" section points here; it was deleted once
+    from hackrfpy import load_iq, read_sigmf_meta
+    names = sorted(f for f in os.listdir(SAMPLE_DATA) if f.endswith(".iq"))
+    assert names == ["fm_2Msps.iq", "ism433_2Msps.iq", "ism915_2Msps.iq"]
+    iq = load_iq(os.path.join(SAMPLE_DATA, "fm_2Msps.iq"))      # the README snippet
+    meta = read_sigmf_meta(os.path.join(SAMPLE_DATA, "fm_2Msps.iq"))
+    assert len(iq) == 1_000_000 and meta["global"]["core:sample_rate"] == 2e6
+    assert _load("check_recording").main([SAMPLE_DATA]) == 0
+    assert "FAIL" not in capsys.readouterr().out
+
+
 def test_check_recording_flags_damage(tmp_path, capsys):
     from hackrfpy import write_sigmf_meta
     good = bytes(range(256)) * 400

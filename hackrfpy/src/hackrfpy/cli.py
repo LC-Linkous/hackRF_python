@@ -15,15 +15,18 @@
 #   clean stderr + exit codes. All real work lives in core + mixins.
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
 
 from __future__ import annotations
 
 import argparse
+import json
+from datetime import datetime, timezone
 from typing import Any, Sequence
 import os
 import sys
+import time
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
 try:
@@ -111,11 +114,167 @@ def _add_common_rf(p: argparse.ArgumentParser,
                    "(multi-board setups)")
 
 
+def _add_loss_checks(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--buffer-stats", dest="buffer_stats", action="store_true",
+                   help="count overruns (samples the board lost because the "
+                   "computer fell behind) and print them")
+    p.add_argument("--strict", action="store_true",
+                   help="fail on overruns or a capture shorter than asked for "
+                   "(implies --buffer-stats)")
+
+
+def _parse_meta(items: Sequence[str]) -> dict[str, Any] | None:
+    # KEY=VALUE pairs for the sidecar; VALUE is JSON if it parses (numbers,
+    # true/false, lists), otherwise kept as text
+    out: dict[str, Any] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise HackRFValueError(f"--meta wants KEY=VALUE, got {item!r}")
+        try:
+            out[key] = json.loads(value)
+        except ValueError:
+            out[key] = value
+    return out or None
+
+
+def _loss_summary(stats: dict[str, Any] | None) -> str:
+    if not stats:
+        return ""
+    n = stats.get("overruns")
+    text = "overruns: unknown (tools too old)" if n is None else f"overruns: {n}"
+    if stats.get("samples_requested") is not None:
+        text = (f"{stats.get('samples_written')} of {stats['samples_requested']} "
+                f"samples written, {text}")
+    return text
+
+
+PASSTHROUGH = ("clock", "operacake", "debug")
+_OWN_FLAGS = {"--print-cmd": 0, "-v": 0, "--verbose": 0, "--serial": 1,
+              "--tools-dir": 1}
+
+
+def _split_passthrough(argv: list[str]) -> list[str]:
+    # For clock/operacake/debug, everything after hrf's own leading options
+    # belongs to the tool, including things that look like options (-r, -o).
+    # Insert "--" there so argparse doesn't try to read them as hrf's.
+    i = 0
+    while i < len(argv) and argv[i] == "--tools-dir":
+        i += 2
+    if i >= len(argv) or argv[i] not in PASSTHROUGH:
+        return argv
+    j = i + 1
+    while j < len(argv) and argv[j] in _OWN_FLAGS:
+        j += 1 + _OWN_FLAGS[argv[j]]
+    if j < len(argv) and argv[j] != "--":
+        argv = argv[:j] + ["--"] + argv[j:]
+    return argv
+
+
+def _show(res: Any) -> None:
+    # print a device-management tool's output (nothing on a dry run)
+    if res is None:
+        return
+    out, err, _ = res
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    if err:
+        print(err, end="" if err.endswith("\n") else "\n", file=sys.stderr)
+
+
+def _check_flash_target(h: HackRF, firmware: str, what: str,
+                        can_select: bool = True) -> None:
+    # Before anything that writes firmware: the image exists, and it's
+    # unambiguous which board gets it.
+    if not os.path.isfile(firmware) or os.path.getsize(firmware) == 0:
+        raise HackRFValueError(f"{what}: {firmware!r} is missing or empty")
+    boards = h.detect().get("boards") or []
+    if len(boards) > 1 and (not can_select or not h.serial):
+        how = ("connect only the board to program" if not can_select
+               else "pass --serial to choose one")
+        raise HackRFValueError(f"{what}: {len(boards)} boards are connected; {how}")
+
+
+def _run_until_interrupted(h: HackRF, proc: Any, args: argparse.Namespace,
+                           started: datetime) -> None:
+    # An open-ended capture hands back a running process. Keep it going until
+    # Ctrl-C (or until hackrf_transfer stops by itself), stop it cleanly, then
+    # do what a bounded capture does: counters and sidecar.
+    print(f"[*] recording to {args.out}; press Ctrl-C to stop", file=sys.stderr)
+    try:
+        while proc.is_alive():
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    _, err, _ = proc.stop()
+    use_b = args.buffer_stats or args.strict
+    h._record_transfer_stats(err.decode(errors="replace"), expected=use_b)
+    p = h.last_params or {}
+    h._finish_file(args.out, p.get("freq", args.frequency),
+                   p.get("sample_rate", args.sample_rate), p.get("lna", args.lna),
+                   p.get("vga", args.vga), p.get("amp", args.amp),
+                   p.get("baseband_bw", 0), use_b=use_b, strict=False,
+                   samples_requested=None, started=started, sigmf=args.sigmf,
+                   sha256=args.sigmf_sha256 is not False,
+                   extra=_parse_meta(args.meta),
+                   board=h._board_facts() if args.sigmf else {})
+    size = os.path.getsize(args.out) // 2 if os.path.isfile(args.out) else 0
+    print(f"[*] stopped: {size} samples in {args.out}", file=sys.stderr)
+
+
+def _rx_to_stdout(h: HackRF, args: argparse.Namespace) -> None:
+    # Raw int8 I/Q on stdout, for piping. Goes through the library's stream
+    # path, so on Windows the newline translation is undone first. Everything
+    # else (warnings, counters) goes to stderr so the stream stays clean.
+    n = args.num_samples
+    if n is None and args.duration is not None:
+        n = int(args.duration * args.sample_rate)
+    if args.print_cmd:
+        h.capture(args.frequency, args.sample_rate, to_stdout=True,
+                  num_samples=n, lna=args.lna, vga=args.vga, amp=args.amp,
+                  bias_tee=args.bias_tee, baseband_bw=args.baseband_bw,
+                  print_cmd=True, buffer_stats=args.buffer_stats)
+        return
+    out = sys.stdout.buffer
+    sent = 0
+    with h.capture_stream(args.frequency, args.sample_rate, num_samples=n,
+                          lna=args.lna, vga=args.vga, amp=args.amp,
+                          bias_tee=args.bias_tee, baseband_bw=args.baseband_bw,
+                          buffer_stats=args.buffer_stats or args.strict) as blocks:
+        try:
+            for iq in blocks:
+                if n is not None and sent + len(iq) > n:
+                    iq = iq[: n - sent]
+                out.write(h.encode_iq(iq))
+                sent += len(iq)
+                if n is not None and sent >= n:
+                    break
+            out.flush()
+        except BrokenPipeError:
+            # the reader went away (e.g. `| head -c`): normal for a pipe
+            try:
+                sys.stdout = open(os.devnull, "w")
+            except OSError:
+                pass
+        except KeyboardInterrupt:
+            pass
+    if args.buffer_stats or args.strict:
+        print(_loss_summary(h.last_transfer_stats), file=sys.stderr)
+    if args.strict:
+        n_ovr = (h.last_transfer_stats or {}).get("overruns")
+        if n_ovr or (n is not None and sent < n):
+            from .exceptions import HackRFDeviceError
+            raise HackRFDeviceError(f"{sent} of {n} samples sent, overruns: {n_ovr}")
+
+
 class HackRFCLI:
     def __init__(self, a: Sequence[str] | None = None) -> None:
         main_parser = argparse.ArgumentParser(prog="hrf", description="hackrfpy")
         main_parser.add_argument("--version", action="version",
                                  version=f"%(prog)s {_VERSION}")
+        main_parser.add_argument("--tools-dir", dest="tools_dir",
+                                 help="folder holding the hackrf_* tools, if "
+                                 "they aren't on PATH (or set HACKRFPY_TOOLS_DIR)")
         sub = main_parser.add_subparsers(dest="subparser_name")
 
         # info
@@ -142,9 +301,12 @@ class HackRFCLI:
         # main() enforces that one of the two resolves a frequency)
         sp = sub.add_parser("rx", help="receive IQ to a file")
         _add_common_rf(sp, freq_required=False)
-        sp.add_argument("-o", "--out", default="capture.iq")
+        sp.add_argument("-o", "--out", default="capture.iq",
+                        help="file to write, or - for raw int8 I/Q on stdout "
+                        "(for piping into another program)")
         sp.add_argument("-n", "--num-samples", dest="num_samples", type=int)
-        sp.add_argument("-d", "--duration", type=float, help="seconds")
+        sp.add_argument("-d", "--duration", type=float,
+                        help="seconds; with neither -n nor -d, runs until Ctrl-C")
         sp.add_argument("-l", "--lna", type=int, default=16)
         sp.add_argument("-g", "--vga", type=int, default=20)
         sp.add_argument("-a", "--amp", action="store_true")
@@ -154,6 +316,13 @@ class HackRFCLI:
                         help="rolling files of N seconds each")
         sp.add_argument("--no-sigmf", dest="sigmf", action="store_false")
         sp.add_argument("--preset", help="apply a band preset for freq/rate")
+        _add_loss_checks(sp)
+        sp.add_argument("--no-hash", dest="sigmf_sha256", action="store_false",
+                        default=None, help="leave the sha256 out of the sidecar "
+                        "(saves time on large files)")
+        sp.add_argument("--meta", action="append", default=[],
+                        metavar="KEY=VALUE", help="extra sidecar field, e.g. "
+                        "--meta core:description='roof antenna'; repeatable")
 
         # tx
         sp = sub.add_parser("tx", help="transmit IQ from a file, or a CW "
@@ -231,19 +400,72 @@ class HackRFCLI:
         sp.add_argument("--force", action="store_true")
         sp.add_argument("-v", "--verbose", action="store_true")
         sp.add_argument("--serial", help="select a board by serial number")
+        _add_loss_checks(sp)
+
+        # ---- device management ----
+        # clock/operacake/debug pass their options straight to the tool;
+        # hrf's own options must come first (see _split_passthrough)
+        for tool, what in (("clock", "hackrf_clock: clock input/output settings"),
+                           ("operacake", "hackrf_operacake: Opera Cake antenna "
+                            "switching (no options: list boards)"),
+                           ("debug", "hackrf_debug: read/write chip registers "
+                            "(advanced)")):
+            sp = sub.add_parser(tool, help=what, description=(
+                f"{what}. Options after hrf's own (--serial, --print-cmd, -v) "
+                f"go to hackrf_{tool} unchanged; `hrf {tool} -- -h` shows its "
+                f"help."))
+            sp.add_argument("tool_args", nargs="*", help=argparse.SUPPRESS)
+            sp.add_argument("--print-cmd", dest="print_cmd", action="store_true")
+            sp.add_argument("-v", "--verbose", action="store_true")
+            sp.add_argument("--serial", help="select a board by serial number")
+
+        sp = sub.add_parser("spiflash", help="read, write or reset the board's "
+                            "firmware flash (write is dangerous)")
+        fl = sp.add_subparsers(dest="flash_action", required=True)
+        f = fl.add_parser("read", help="copy the firmware flash to a file (safe)")
+        f.add_argument("out")
+        f.add_argument("-l", "--length", type=int, help="bytes to read")
+        f = fl.add_parser("reset", help="reboot the board")
+        f = fl.add_parser("write", help="write firmware to flash: can BRICK the "
+                          "board if interrupted or given a bad image")
+        f.add_argument("firmware", help="firmware .bin from a hackrf release")
+        f.add_argument("--confirm", action="store_true",
+                       help="required: you have a verified image and stable power")
+        for f in fl.choices.values():
+            f.add_argument("--print-cmd", dest="print_cmd", action="store_true")
+            f.add_argument("-v", "--verbose", action="store_true")
+            f.add_argument("--serial", help="select a board by serial number")
+
+        sp = sub.add_parser("cpldjtag", help="program CPLD firmware (dangerous; "
+                            "only needed for old firmware)")
+        sp.add_argument("firmware", help="CPLD .xsvf image")
+        sp.add_argument("--confirm", action="store_true",
+                        help="required: you are certain")
+        sp.add_argument("--print-cmd", dest="print_cmd", action="store_true")
+        sp.add_argument("-v", "--verbose", action="store_true")
 
         # presets
         sp = sub.add_parser("presets", help="list band presets")
 
-        self.args = main_parser.parse_args(a)
+        # --tools-dir is accepted after the subcommand too (hrf rx --tools-dir
+        # ...); SUPPRESS keeps a value given before the subcommand
+        for p in sub.choices.values():
+            p.add_argument("--tools-dir", dest="tools_dir",
+                           default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+        self.args = main_parser.parse_args(_split_passthrough(
+            list(sys.argv[1:] if a is None else a)))
         self._parser = main_parser
 
     def getArgs(self) -> argparse.Namespace:
         return self.args
 
     def _make_device(self, args: argparse.Namespace) -> HackRF:
+        extra: dict[str, Any] = {}
+        if getattr(args, "tools_dir", None):
+            extra["tools_dir"] = args.tools_dir
         h = HackRF(verbose=getattr(args, "verbose", False),
-                   serial=getattr(args, "serial", None))
+                   serial=getattr(args, "serial", None), **extra)
         h.allow_out_of_spec = getattr(args, "force", False)
         # restore persisted mode so rx/tx/sweep honor it across invocations
         h.restore_mode(read_mode())
@@ -298,12 +520,25 @@ class HackRFCLI:
             if args.frequency is None:
                 raise HackRFValueError(
                     "rx needs a frequency: pass -f/--frequency or --preset")
-            h.capture(args.frequency, args.sample_rate, out=args.out,
-                      num_samples=args.num_samples, duration=args.duration,
-                      lna=args.lna, vga=args.vga, amp=args.amp,
-                      bias_tee=args.bias_tee, baseband_bw=args.baseband_bw,
-                      sigmf=args.sigmf, segment_secs=args.segment_secs,
-                      print_cmd=args.print_cmd)
+            if args.out == "-":
+                _rx_to_stdout(h, args)
+                return
+            open_ended = (args.num_samples is None and args.duration is None
+                          and not args.segment_secs)
+            started = datetime.now(timezone.utc)
+            res = h.capture(args.frequency, args.sample_rate, out=args.out,
+                            num_samples=args.num_samples, duration=args.duration,
+                            lna=args.lna, vga=args.vga, amp=args.amp,
+                            bias_tee=args.bias_tee, baseband_bw=args.baseband_bw,
+                            sigmf=args.sigmf, segment_secs=args.segment_secs,
+                            print_cmd=args.print_cmd,
+                            buffer_stats=args.buffer_stats, strict=args.strict,
+                            sigmf_sha256=args.sigmf_sha256,
+                            sigmf_extra=_parse_meta(args.meta))
+            if open_ended and res is not None:
+                _run_until_interrupted(h, res, args, started)
+            if not args.print_cmd and (args.buffer_stats or args.strict):
+                print(_loss_summary(h.last_transfer_stats), file=sys.stderr)
 
         elif name == "tx":
             if args.cw and args.source:
@@ -325,6 +560,12 @@ class HackRFCLI:
                 return
             if not args.source:
                 raise HackRFValueError("tx needs a source file (or --cw)")
+            if (args.repeat and args.num_samples is None and not args.duration
+                    and not args.max_duration and not args.print_cmd):
+                raise HackRFValueError(
+                    "tx -R needs --max-duration (or -d / -n): a repeating "
+                    "transmit with no time bound is exactly the "
+                    "orphan-transmitter risk the library exists to prevent")
             h.transmit(args.frequency, args.sample_rate, args.source,
                        txvga=args.txvga, amp=args.amp, bias_tee=args.bias_tee,
                        baseband_bw=args.baseband_bw, repeat=args.repeat,
@@ -372,7 +613,44 @@ class HackRFCLI:
                                   on_update=_print_update, lna=args.lna,
                                   vga=args.vga, amp=args.amp)
 
+        elif name in PASSTHROUGH:
+            tool_args = list(args.tool_args)
+            if name == "operacake" and not tool_args:
+                tool_args = ["-l"]
+            _show(getattr(h, name)(*tool_args, print_cmd=args.print_cmd))
+
+        elif name == "spiflash":
+            if args.flash_action == "read":
+                _show(h.spiflash_read(args.out, args.length,
+                                      print_cmd=args.print_cmd))
+            elif args.flash_action == "reset":
+                _show(h.spiflash_reset(print_cmd=args.print_cmd))
+            else:
+                if not args.print_cmd:
+                    _check_flash_target(h, args.firmware, "spiflash write")
+                _show(h.spiflash_write(args.firmware, confirm=args.confirm,
+                                       print_cmd=args.print_cmd))
+
+        elif name == "cpldjtag":
+            if not args.print_cmd:
+                _check_flash_target(h, args.firmware, "cpldjtag",
+                                    can_select=False)
+            _show(h.cpldjtag(args.firmware, confirm=args.confirm,
+                             print_cmd=args.print_cmd))
+
         elif name == "scan":
+            checks = args.buffer_stats or args.strict
+            if checks:
+                # print as each frequency finishes, while its counts are current
+                def _show_scan(f: float, iq: Any) -> None:
+                    print(f"{f/1e6:.3f} MHz  {h.power_dbfs(iq):.1f} dBFS  "
+                          f"{_loss_summary(h.last_transfer_stats)}")
+                h.scan_frequencies(list(args.freqs), args.sample_rate,
+                                   args.num_samples, lna=args.lna, vga=args.vga,
+                                   amp=args.amp, on_capture=_show_scan,
+                                   buffer_stats=args.buffer_stats,
+                                   strict=args.strict)
+                return
             results = h.scan_frequencies(list(args.freqs), args.sample_rate,
                                          args.num_samples, lna=args.lna,
                                          vga=args.vga, amp=args.amp)

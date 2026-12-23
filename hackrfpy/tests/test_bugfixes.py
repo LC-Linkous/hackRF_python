@@ -3,49 +3,28 @@
 ##--------------------------------------------------------------------\
 #   hackrfpy  'tests/test_bugfixes.py'
 #   Regression tests for the 2026-06-10 bug-fix pass. Each test pins one
-#   fixed behavior. No device needed (dry-run tests need hackrf-tools).
+#   fixed behavior. No device or hackrf-tools needed.
 #
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
-
-import shutil
 
 import numpy as np
 import pytest
 
 from hackrfpy import HackRF, load_iq
-from hackrfpy.cli import HackRFCLI
 from hackrfpy.exceptions import HackRFValueError
 
 
-needs_tools = pytest.mark.skipif(
-    shutil.which("hackrf_transfer") is None,
-    reason="hackrf-tools not installed")
-
-
-# ---- bug 1: `hrf rx --preset` used to die in argparse (-f was required) ----
-@needs_tools
-def test_rx_preset_supplies_frequency(capsys):
-    app = HackRFCLI(["rx", "--preset", "ads-b", "-n", "4000000", "--print-cmd"])
-    app.main(app.getArgs())
-    out = capsys.readouterr().out
-    assert "hackrf_transfer" in out
-    assert "-f 1090000000" in out          # came from the preset
-
-
-@needs_tools
-def test_rx_without_freq_or_preset_raises():
-    app = HackRFCLI(["rx", "-n", "1000", "--print-cmd"])
-    with pytest.raises(HackRFValueError):
-        app.main(app.getArgs())
+# bug 1 (`hrf rx --preset` died in argparse because -f was required) is pinned
+# by test_cli.py: test_rx_preset_supplies_frequency and
+# test_rx_without_freq_or_preset_raises, which run against stub binaries.
 
 
 # ---- bug 4: print_cmd dry runs now uniformly return None ----
-@needs_tools
-def test_print_cmd_returns_none(capsys):
-    h = HackRF()
+def test_print_cmd_returns_none(stub_device, capsys):
+    h = stub_device(info={}, transfer={})      # resolvable, never run
     assert h._run(["info"], mode="blocking", print_cmd=True) is None
     capsys.readouterr()
     # open-ended capture dry run must not hand back a fake handle

@@ -14,7 +14,7 @@
 #
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
 
 import os
@@ -446,3 +446,222 @@ def test_scan_prints_line_per_freq(cli_env, capsys):
     out = capsys.readouterr().out
     assert "100.000 MHz" in out
     assert "433.920 MHz" in out
+
+
+# =====================================================================
+# 1.3.0 loss checks and sidecar options
+# =====================================================================
+@pytest.fixture
+def working_transfer(cli_env):
+    # replace the resolve-only stub with one that honours -n and -B
+    from conftest import _write_stub
+    for leftover in ("hackrf_transfer", "hackrf_transfer.bat", "hackrf_transfer.py"):
+        p = os.path.join(cli_env.tools, leftover)
+        if os.path.exists(p):
+            os.remove(p)
+
+    def make(**spec):
+        spec = {"honor_n": True, "help_text": "Usage:\n\t[-B]\n", **spec}
+        _write_stub(cli_env.tools, "hackrf_transfer", **spec)
+    make()
+    return make
+
+
+def test_rx_buffer_stats_prints_and_records(cli_env, working_transfer, capsys):
+    from hackrfpy import read_sigmf_meta
+    out = str(cli_env.tmp / "cap.iq")
+    _run_cli(["rx", "-f", "433.92M", "-n", "1000", "-o", out, "--buffer-stats",
+              "--meta", "core:description=roof antenna", "--meta", "run=7"])
+    # on stderr, so stdout stays clean for piping
+    assert "1000 of 1000 samples written, overruns: 0" in capsys.readouterr().err
+    g = read_sigmf_meta(out)["global"]
+    assert g["hackrf:overruns"] == 0
+    assert g["core:description"] == "roof antenna" and g["run"] == 7
+    assert "hackrfpy:sha256" in g
+
+
+def test_rx_no_hash(cli_env, working_transfer):
+    from hackrfpy import read_sigmf_meta
+    out = str(cli_env.tmp / "cap.iq")
+    _run_cli(["rx", "-f", "433.92M", "-n", "1000", "-o", out, "--no-hash"])
+    assert "hackrfpy:sha256" not in read_sigmf_meta(out)["global"]
+
+
+def test_rx_strict_fails_on_short_file(cli_env, working_transfer):
+    from hackrfpy.exceptions import HackRFDeviceError
+    working_transfer(honor_n=False, write_samples=10)
+    with pytest.raises(HackRFDeviceError, match="holds 10 samples"):
+        _run_cli(["rx", "-f", "433.92M", "-n", "1000", "--strict",
+                  "-o", str(cli_env.tmp / "cap.iq")])
+
+
+def test_rx_print_cmd_shows_b(cli_env, capsys):
+    _run_cli(["rx", "-f", "433.92M", "-n", "1000", "--buffer-stats", "--print-cmd"])
+    assert "-B" in capsys.readouterr().out.split()
+
+
+def test_rx_bad_meta(cli_env, working_transfer):
+    with pytest.raises(HackRFValueError, match="KEY=VALUE"):
+        _run_cli(["rx", "-f", "433.92M", "-n", "10", "--meta", "novalue",
+                  "-o", str(cli_env.tmp / "cap.iq")])
+
+
+def test_scan_buffer_stats(cli_env, working_transfer, capsys):
+    _run_cli(["scan", "98.1M", "433.92M", "-n", "20000", "--buffer-stats"])
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "MHz" in ln]
+    assert len(lines) == 2 and all("overruns: 0" in ln for ln in lines)
+
+
+# =====================================================================
+# open-ended rx, rx to stdout, tx -R bound, --tools-dir
+# =====================================================================
+def test_open_ended_rx_runs_until_ctrl_c(cli_env, working_transfer, monkeypatch, capsys):
+    from hackrfpy import read_sigmf_meta
+    working_transfer(honor_n=False, write_samples=1000, idle=True)
+    ticks, real_sleep = [], cli.time.sleep
+
+    def fake_sleep(s):
+        ticks.append(s)
+        real_sleep(s)                          # give the stub time to write
+        if len(ticks) == 3:
+            raise KeyboardInterrupt            # the user presses Ctrl-C
+    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+    out = str(cli_env.tmp / "open.iq")
+    _run_cli(["rx", "-f", "100M", "-o", out, "--buffer-stats"])
+    err = capsys.readouterr().err
+    assert "press Ctrl-C" in err and "stopped: 1000 samples" in err
+    assert ticks[:3] == [0.2] * 3               # it waited, instead of exiting
+    assert read_sigmf_meta(out)["global"]["hackrfpy:sha256"]
+
+
+def test_rx_to_stdout_streams_exact_bytes(cli_env, working_transfer, capsysbinary):
+    _run_cli(["rx", "-f", "100M", "-n", "5000", "-o", "-"])
+    got = capsysbinary.readouterr().out
+    assert got == (bytes(range(256)) * 40)[:10000]
+    assert not os.path.exists(os.path.join(os.getcwd(), "-.sigmf-meta"))
+
+
+def test_rx_to_stdout_duration_becomes_sample_count(cli_env, working_transfer, capsysbinary):
+    _run_cli(["rx", "-f", "100M", "-s", "2M", "-d", "0.01", "-o", "-"])
+    assert len(capsysbinary.readouterr().out) == 2 * 20000
+
+
+def test_tx_repeat_needs_a_bound(cli_env, tmp_path, capsys):
+    src = tmp_path / "sig.iq"
+    src.write_bytes(b"\x00\x01" * 16)
+    cli.write_mode("tx")
+    with pytest.raises(HackRFValueError, match="--max-duration"):
+        _run_cli(["tx", str(src), "-f", "433.92M", "-R"])
+    _run_cli(["tx", str(src), "-f", "433.92M", "-R", "--print-cmd"])   # dry run is fine
+    assert "-R" in capsys.readouterr().out.split()
+
+
+def test_tools_dir_option_and_environment(monkeypatch):
+    for argv in (["--tools-dir", "X", "info"], ["info", "--tools-dir", "X"]):
+        assert cli.HackRFCLI(argv).getArgs().tools_dir == "X"
+    assert getattr(cli.HackRFCLI(["info"]).getArgs(), "tools_dir", None) is None
+    from hackrfpy import HackRF
+    monkeypatch.setenv("HACKRFPY_TOOLS_DIR", "/some/tools")
+    assert HackRF().tools_dir == "/some/tools"
+    assert HackRF(tools_dir="/mine").tools_dir == "/mine"   # explicit wins
+
+
+def test_missing_tools_message_says_how_to_fix(tmp_path, monkeypatch):
+    from hackrfpy import HackRF
+    from hackrfpy.exceptions import HackRFError
+    monkeypatch.delenv("HACKRFPY_TOOLS_DIR", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(HackRFError, match="HACKRFPY_TOOLS_DIR"):
+        HackRF(tools_dir=str(tmp_path)).resolve("info")
+
+
+# =====================================================================
+# device management: clock / operacake / debug passthroughs, spiflash,
+# cpldjtag. Stub binaries only; nothing is flashed.
+# =====================================================================
+MULTI_INFO = open(os.path.join(os.path.dirname(__file__), "fixtures",
+                               "hackrf_info_multi.txt")).read()
+
+
+@pytest.mark.parametrize("argv, serial, tool_args", [
+    (["clock", "-a"], None, ["-a"]),
+    (["clock", "-o", "1"], None, ["-o", "1"]),
+    (["debug", "--serial", "abc", "-n", "0", "-r"], "abc", ["-n", "0", "-r"]),
+    (["--tools-dir", "T", "debug", "-v", "--max2837", "-r"], None,
+     ["--max2837", "-r"]),
+    (["operacake", "--", "-h"], None, ["-h"]),
+    (["operacake"], None, []),
+])
+def test_passthrough_args_reach_the_tool(argv, serial, tool_args):
+    a = cli.HackRFCLI(argv).getArgs()
+    assert a.tool_args == tool_args and getattr(a, "serial", None) == serial
+
+
+def test_passthrough_dry_runs(cli_env, capsys):
+    for tool in ("hackrf_clock", "hackrf_operacake", "hackrf_debug"):
+        _write_tool(cli_env.tools, tool)
+    _run_cli(["clock", "--serial", "abc", "--print-cmd", "-r"])
+    _run_cli(["operacake", "--print-cmd"])
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0].split()[1:] == ["-d", "abc", "-r"]      # serial injected
+    assert lines[1].split()[1:] == ["-l"]                   # bare operacake lists
+
+
+def test_passthrough_prints_the_tool_output(cli_env, capsys):
+    _write_tool(cli_env.tools, "hackrf_clock", emit="CLKIN signal detected: no\n")
+    _run_cli(["clock", "-i"])
+    assert "CLKIN signal detected: no" in capsys.readouterr().out
+
+
+def test_spiflash_read_and_reset_dry_runs(cli_env, capsys):
+    _write_tool(cli_env.tools, "hackrf_spiflash")
+    _run_cli(["spiflash", "read", "fw.bin", "-l", "1024", "--print-cmd"])
+    _run_cli(["spiflash", "reset", "--print-cmd"])
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0].split()[1:] == ["-r", "fw.bin", "-l", "1024"]
+    assert lines[1].split()[1:] == ["-R"]
+
+
+def test_spiflash_write_gates(cli_env, tmp_path, capsys):
+    _write_tool(cli_env.tools, "hackrf_spiflash", emit="Writing 4 bytes\n")
+    fw = tmp_path / "hackrf_one_usb.bin"
+    fw.write_bytes(b"\x00" * 4)
+    with pytest.raises(HackRFValueError, match="missing or empty"):
+        _run_cli(["spiflash", "write", str(tmp_path / "nope.bin"), "--confirm"])
+    with pytest.raises(HackRFValueError, match="BRICK"):
+        _run_cli(["spiflash", "write", str(fw)])            # no --confirm
+    _run_cli(["spiflash", "write", str(fw), "--print-cmd"])  # dry run needs none
+    _run_cli(["spiflash", "write", str(fw), "--confirm"])
+    assert "Writing 4 bytes" in capsys.readouterr().out
+
+
+def test_spiflash_write_needs_serial_with_several_boards(cli_env, tmp_path):
+    _write_tool(cli_env.tools, "hackrf_info", emit=MULTI_INFO)
+    _write_tool(cli_env.tools, "hackrf_spiflash")
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(b"\x00" * 4)
+    with pytest.raises(HackRFValueError, match="pass --serial"):
+        _run_cli(["spiflash", "write", str(fw), "--confirm"])
+
+
+def test_cpldjtag_gates(cli_env, tmp_path, capsys):
+    _write_tool(cli_env.tools, "hackrf_cpldjtag", emit="CPLD done\n")
+    img = tmp_path / "default.xsvf"
+    img.write_bytes(b"\x00" * 4)
+    with pytest.raises(SystemExit):                          # no board selection
+        cli.HackRFCLI(["cpldjtag", str(img), "--serial", "abc"])
+    with pytest.raises(HackRFValueError, match="brick"):
+        _run_cli(["cpldjtag", str(img)])
+    _run_cli(["cpldjtag", str(img), "--confirm"])
+    assert "CPLD done" in capsys.readouterr().out
+    _write_tool(cli_env.tools, "hackrf_info", emit=MULTI_INFO)
+    with pytest.raises(HackRFValueError, match="connect only the board"):
+        _run_cli(["cpldjtag", str(img), "--confirm"])
+
+
+def test_library_cpldjtag_refuses_a_serial_it_cannot_honour(stub_device, tmp_path):
+    h = stub_device(cpldjtag={})
+    h.serial = "abc"
+    with pytest.raises(HackRFValueError, match="can't select a board"):
+        h.cpldjtag(str(tmp_path / "x.xsvf"), confirm=True)
+    assert h.cpldjtag("x.xsvf", print_cmd=True) is None      # dry run still fine

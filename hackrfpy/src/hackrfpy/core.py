@@ -16,7 +16,7 @@
 #
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
 
 from __future__ import annotations
@@ -394,8 +394,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
         # ---- binary resolution ----
         # tools_dir lets Windows installs point at the hackrf-tools folder when
-        # they aren't on PATH.
-        self.tools_dir = tools_dir
+        # they aren't on PATH. HACKRFPY_TOOLS_DIR sets it for code you don't
+        # control (the hrf CLI, a downstream app).
+        self.tools_dir = tools_dir or os.environ.get("HACKRFPY_TOOLS_DIR") or None
 
         # ---- handle-mode safety backstop (Tier B) ----
         # TX handles are ALWAYS atexit-stopped. RX handles are too by default;
@@ -489,7 +490,10 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         return self._mode
 
     def set_mode(self, value: str) -> str:
-        """Switch operating mode ("rx" or "tx") and persist it.
+        """Switch this instance's operating mode ("rx" or "tx").
+
+        The mode lives on the instance; the hrf CLI is what saves it between
+        runs.
 
         Switching to TX prints the one-time safety banner. Transmit methods
         refuse unless the instance is in TX mode; this switch is the deliberate
@@ -678,7 +682,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         if path is None:
             raise HackRFDeviceError(
                 f"'{name}' not found. Install hackrf-tools (Great Scott "
-                f"Gadgets) or set tools_dir / [tools].dir in config.")
+                f"Gadgets) or point at the folder: tools_dir=..., hrf --tools-dir, or the "
+                f"HACKRFPY_TOOLS_DIR environment variable.")
         return path
 
     # =================================================================

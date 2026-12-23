@@ -48,6 +48,13 @@ class DeviceMixin(HostOps):
             raise HackRFValueError(
                 "cpldjtag flashes the CPLD and can brick the board. "
                 "Pass confirm=True if you are certain.")
+        if self.serial and not print_cmd:
+            # hackrf_cpldjtag has no -d: it programs whichever board it opens
+            # first, so honouring serial= silently is impossible
+            raise HackRFValueError(
+                "hackrf_cpldjtag can't select a board by serial; it programs "
+                "the first one it finds. Connect only the board to program "
+                "and leave serial unset.")
         return self._run(["cpldjtag", "-x", firmware], mode="blocking",
                          text=True, print_cmd=print_cmd)
 

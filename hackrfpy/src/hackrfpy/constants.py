@@ -18,7 +18,7 @@
 #
 #
 #   Author(s): Lauren Linkous
-#   Last Update: July 11, 2026
+#   Last Update: December 22, 2026
 ##--------------------------------------------------------------------\
 
 # ---- hard ranges (reject-by-default; --force / allow_out_of_spec downgrades
