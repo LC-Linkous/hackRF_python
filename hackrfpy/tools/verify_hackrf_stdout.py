@@ -76,15 +76,18 @@ def verdict(s):
 def run_tool(argv, out_path=None, shell_redirect=False, timeout=60):
     t0 = time.time()
     if shell_redirect:
-        quoted = subprocess.list2cmdline(argv) if os.name == "nt" else " ".join(
-            "'" + a.replace("'", "'\\''") + "'" for a in argv)
         if os.name == "nt":
-            cmd = ["cmd.exe", "/d", "/c", f"{quoted} > \"{out_path}\""]
+            # One string, not a list: Python would escape inner quotes as \",
+            # which cmd.exe doesn't understand. /s makes cmd strip only the
+            # outermost pair of quotes and run the rest as written.
+            quoted = subprocess.list2cmdline(argv)
+            cmd = f'cmd.exe /d /s /c "{quoted} > "{out_path}""'
         else:
+            quoted = " ".join("'" + a.replace("'", "'\\''") + "'" for a in argv)
             cmd = ["/bin/sh", "-c", f"{quoted} > '{out_path}'"]
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            timeout=timeout)
-        data = open(out_path, "rb").read()
+        data = open(out_path, "rb").read() if os.path.exists(out_path) else b""
     elif out_path is None:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=timeout)
@@ -128,11 +131,16 @@ def main():
         for how in ("file", "pipe", "shell"):
             path = os.path.join(out, f"{how}_{rate_txt}Msps.bin")
             argv = base + ["-r", "-" if how != "file" else path]
-            data, rc, err, secs = run_tool(
-                argv, None if how == "pipe" else path, shell_redirect=(how == "shell"))
+            try:
+                data, rc, err, secs = run_tool(
+                    argv, None if how == "pipe" else path, shell_redirect=(how == "shell"))
+            except Exception as e:                       # noqa: BLE001
+                # record it and carry on: one broken path must not lose the rest
+                data, rc, err, secs = b"", None, f"{type(e).__name__}: {e}", None
             s = stats(data, 2 * n)
             row = {"rate_msps": float(rate_txt), "path": how, "returncode": rc,
-                   "seconds": secs, **s, "verdict": verdict(s), "argv": argv}
+                   "seconds": secs, **s, "argv": argv,
+                   "verdict": verdict(s) if data else f"ERROR (no data): {err.strip()[-200:]}"}
             rows.append(row)
             with open(os.path.join(out, f"stderr_{how}_{rate_txt}Msps.txt"), "w") as f:
                 f.write(err)

@@ -106,7 +106,9 @@ def test_verify_hackrf_stdout(stub_device, tmp_path):
     tool = os.path.join(str(tmp_path), "hackrf_transfer" + (".bat" if os.name == "nt" else ""))
     r = _script("verify_hackrf_stdout", "--tool", tool, "--rates", "1", "--seconds", "0.1",
                 cwd=str(tmp_path))
-    rows = json.loads(next(tmp_path.glob("verify_hackrf_stdout_*/result.json"))
+    found = list(tmp_path.glob("verify_hackrf_stdout_*/result.json"))
+    assert found, f"no result.json\n{r.stdout}\n{r.stderr}"
+    rows = json.loads(found[0]
                       .read_text())["rows"]
     verdicts = {r_["path"]: r_["verdict"] for r_ in rows}
     assert verdicts["file"] == "CLEAN"
