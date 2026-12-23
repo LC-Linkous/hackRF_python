@@ -66,6 +66,86 @@ jobs:
           files: hackrfpy/coverage.xml
           fail_ci_if_error: false
 
+  windows-pipe:
+    # The newline repair exists for one Windows-only fault: hackrf_transfer's
+    # stdout in the C runtime's text mode. The matrix above tests the repair
+    # with the translation simulated. This job checks it against the real
+    # thing (a stub writing through msvcrt in O_TEXT mode) and fails if the
+    # test was skipped, so the check can't quietly stop running.
+    name: Windows newline repair (real C runtime)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync environment
+        run: uv sync
+
+      - name: Text-mode stdout is detected and repaired
+        shell: pwsh
+        run: |
+          $out = uv run pytest -v -rs `
+            "tests/test_newlines.py::test_real_crt_text_mode_is_repaired" `
+            "tests/test_tools.py::test_verify_hackrf_stdout"
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { exit $code }
+          if (-not ($out -match "test_real_crt_text_mode_is_repaired PASSED")) {
+            Write-Error "the real C runtime test did not run"
+            exit 1
+          }
+
+  linux-real-tool:
+    # The stubs imitate hackrf_transfer; this runs the real one. It builds
+    # hackrf_transfer.c from Great Scott Gadgets' source against
+    # tests/realtool/fakelib.c (a libhackrf stand-in that streams at the
+    # requested rate and counts overruns), so hackrfpy meets the tool's
+    # actual shutdown order, statistics output and option handling. Two
+    # releases: a current one, and 2021.03.1, which predates -B. Bump NEW_TAG
+    # when a new hackrf-tools release comes out. Fails if any test skipped.
+    name: Linux, real hackrf_transfer
+    runs-on: ubuntu-latest
+    env:
+      NEW_TAG: v2026.01.3
+      OLD_TAG: v2021.03.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch hackrf-tools source
+        working-directory: .
+        run: |
+          git clone --quiet --depth 1 --branch "$NEW_TAG" https://github.com/greatscottgadgets/hackrf "$RUNNER_TEMP/hackrf-new"
+          git clone --quiet --depth 1 --branch "$OLD_TAG" https://github.com/greatscottgadgets/hackrf "$RUNNER_TEMP/hackrf-old"
+
+      - name: Build hackrf_transfer against the fake libhackrf
+        run: |
+          sh tests/realtool/build.sh "$RUNNER_TEMP/hackrf-new" "$RUNNER_TEMP/rt/new"
+          sh tests/realtool/build.sh "$RUNNER_TEMP/hackrf-old" "$RUNNER_TEMP/rt/old"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Sync environment
+        run: uv sync
+
+      - name: hackrfpy against the real tool
+        run: |
+          set -o pipefail
+          HACKRFPY_REAL_TOOL="$RUNNER_TEMP/rt/new" HACKRFPY_REAL_TOOL_OLD="$RUNNER_TEMP/rt/old" \
+            uv run pytest tests/test_real_tool.py -v -rs | tee "$RUNNER_TEMP/out.txt"
+          if grep -q " skipped" "$RUNNER_TEMP/out.txt"; then
+            echo "::error::a real-tool test was skipped"
+            exit 1
+          fi
+
   lint:
     name: ruff + mypy
     runs-on: ubuntu-latest
