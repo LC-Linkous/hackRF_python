@@ -651,6 +651,7 @@ The `HackRF` class is composed from mixins. Methods build a `hackrf-tools` comma
 * **Signature:** `open_receiver(freq, sample_rate, *, lna=16, vga=20, amp=False, baseband_bw=None, read_samples=131072, buffer_stats=False)`
 * **Returns:** a `PersistentReceiver` (use as a context manager).
 * **Notes:** opens **one long-lived** `hackrf_transfer` you drain in segments, so you pay the ~startup cost **once** instead of per capture — the efficient path for collecting many segments over time. **Fixed-frequency by design** (the binary can't retune mid-stream); for multiple frequencies use `scan_frequencies` or `monitor_frequencies`. The receiver offers `read(n)` (exactly *n* `complex64`), `blocks()` (iterate raw decoded blocks), and `callback(on_block, max_samples=)`. The child is reaped on `__exit__` and registered on the atexit backstop. `read_samples` tunes the stdout read granularity (larger = higher sustained throughput).
+* **Stopping from another thread:** `stop()` (or `close()`) may be called while a different thread is inside `read()`, `blocks()` or `callback()`. The pending `read()` returns what it has, `blocks()` and `callback()` end, and `hackrf_transfer` has exited when `stop()` returns. A `read()` started after that raises `HackRFDeviceError`. Reading itself is for one thread at a time.
 
 ```python
 with h.open_receiver(100e6, 8e6) as rx:

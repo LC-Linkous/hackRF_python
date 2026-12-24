@@ -133,6 +133,9 @@ statistics) without locks. Instances are cheap -- the constructor touches no
 hardware -- so create one per thread, or confine all hackrfpy calls to a
 single worker thread.
 
+The one exception is `PersistentReceiver.stop()` (from `open_receiver()`), which
+may be called from any thread to end a receive that another thread is reading.
+
 ## Examples
 
 The [main GitHub repository](https://github.com/LC-Linkous/hackRF_python) provides runnable examples, grouped by what they demonstrate.

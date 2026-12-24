@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-23
+
+Two stream fixes. The first can silently corrupt samples on Windows; the
+second affects programs that stop a receiver from another thread.
+
+### Fixed
+- Windows: samples from a stream with only 1 to 7 0x0A bytes in it were left
+  corrupted, without a warning. The newline repair waited for 8 before acting,
+  and gave up if the stream ended first. That affects short captures and also
+  long ones of a weak signal. Affects `capture_array()`, `capture_stream()`,
+  `scan_frequencies()`, `open_receiver()` and `hrf rx -o -`, not file captures.
+- `PersistentReceiver.stop()` and `close()` did not stop `hackrf_transfer` if
+  another thread was inside `read()`, `blocks()` or `callback()`: they returned
+  at once and `is_alive()` said False, while `blocks()` and `callback()` kept
+  receiving. They now end the child first, and it has exited when they return.
+  The pending read returns what it has. This also covers a stalled child, a
+  stop during the device-busy retry or while the receiver is still opening, a
+  stop from a signal handler, and the cleanup when Python exits.
+- `PersistentReceiver.is_alive()` stays True after `stop()` if the child could
+  not be ended, and the exit backstop then tries again.
+- `examples/collect_sample_data.py` labelled noise "burst captured", and
+  `--hunt` could stop on it: it compared the single loudest sample with the
+  median, which is about 12 dB in pure noise. It now compares 1 ms blocks.
+- `examples/sample_data/README.md`: `ism433_2Msps.iq` holds a steady tone, not
+  a burst, and `fm_2Msps.iq` has its station 100 kHz above the centre.
+
 ## [1.3.0] - 2026-12-23
 
 Lost-sample reporting, fuller SigMF provenance, and a fix for corrupted
@@ -556,7 +582,8 @@ Initial public release.
 - Validation layer with hard-range checks, gain snapping to real device steps,
   and a parameter readback (`last_params`) reflecting the values actually used.
 
-[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.0...HEAD
+[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.1...HEAD
+[1.3.1]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.0...V1.3.1
 [1.3.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.2.0...V1.3.0
 [1.2.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.1.0...V1.2.0
 [1.1.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.0.0...V1.1.0

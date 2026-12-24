@@ -797,7 +797,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
              check: bool = True, print_cmd: bool = False, kind: str = "rx",
              read_samples: int = 65536,
              on_stderr: Callable[[str], None] | None = None,
-             uninterruptible: bool = False) -> Any:
+             uninterruptible: bool = False,
+             on_start: Callable[[subprocess.Popen[Any]], None] | None = None
+             ) -> Any:
         # argv: full command list whose [0] is a TOOLS key, e.g.
         #       ["transfer", "-r", "out.iq", ...]; resolved to a real path here.
         #
@@ -820,6 +822,10 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         #
         # uninterruptible: blocking mode only, for firmware writes. Ctrl-C
         #            neither reaches the child nor stops the wait for it.
+        #
+        # on_start: "stream" mode only. Called with each child as it is
+        #            launched (again on a busy retry), so its owner can stop it
+        #            from another thread. If it raises, the child is reaped.
         resolved = [self.resolve(argv[0])] + [str(a) for a in argv[1:]]
         if self.serial and argv[0] in C.TOOLS_WITH_SERIAL:
             resolved[1:1] = ["-d", str(self.serial)]
@@ -832,7 +838,7 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
         if mode == "stream":
             return self._stream(resolved, text=text, read_samples=read_samples,
-                                on_stderr=on_stderr)
+                                on_stderr=on_stderr, on_start=on_start)
         if mode == "handle":
             # Tier C (OS dead-man): same gate as the atexit registry below.
             protected = kind == "tx" or self.backstop_rx
@@ -941,7 +947,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
     def _stream(self, resolved: list[str], text: bool = False,
                 read_samples: int = 65536,
-                on_stderr: Callable[[str], None] | None = None
+                on_stderr: Callable[[str], None] | None = None,
+                on_start: Callable[[subprocess.Popen[Any]], None] | None = None
                 ) -> Generator[Any, None, None]:
         # Device-busy retry, stream flavor: if the child dies with the
         # hackrf_open busy signature BEFORE anything was yielded, respawn
@@ -951,7 +958,7 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
             yielded = False
             try:
                 for item in self._stream_once(resolved, text, read_samples,
-                                              on_stderr):
+                                              on_stderr, on_start):
                     yielded = True
                     yield item
                 return
@@ -967,7 +974,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
     def _stream_once(self, resolved: list[str], text: bool = False,
                      read_samples: int = 65536,
-                     on_stderr: Callable[[str], None] | None = None
+                     on_stderr: Callable[[str], None] | None = None,
+                     on_start: Callable[[subprocess.Popen[Any]], None] | None = None
                      ) -> Generator[Any, None, None]:
         # Generator twin of _run. Launch, yield stdout as it arrives, clean up
         # on the caller breaking out (GeneratorExit) so we never leave a
@@ -1007,6 +1015,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         t.start()
         broke_out = True
         try:
+            if on_start is not None:
+                on_start(proc)
             if text:
                 for line in stdout:
                     yield line

@@ -280,3 +280,22 @@ def test_reports_hide_the_board_ids_in_every_form():
         out = redact(text)
         assert "457863c82b4f3f" not in out and "1234" not in out, out
     assert "'index': '0'" in out                    # and nothing else is eaten
+
+
+def test_burst_detector_tells_a_burst_from_noise():
+    import numpy as np
+
+    from hackrfpy import load_iq
+    path = os.path.join(os.path.dirname(TOOLS), "examples", "collect_sample_data.py")
+    spec = importlib.util.spec_from_file_location("collect_sample_data", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    rng = np.random.default_rng(0)
+    iq = rng.normal(0, 0.012, 1_000_000) + 1j * rng.normal(0, 0.012, 1_000_000) + 0.02
+    assert mod._burst_ratio_db(iq) < 1
+    iq[500_000:510_000] = (iq[500_000:510_000] - 0.02) * 5 + 0.02        # 5 ms, +14 dB
+    assert mod._burst_ratio_db(iq) > 10
+    # the shipped recordings hold no burst, which is what their README says
+    for name in ("ism433", "ism915"):
+        assert mod._burst_ratio_db(load_iq(
+            os.path.join(SAMPLE_DATA, f"{name}_2Msps.iq"))) < mod.BURST_DB

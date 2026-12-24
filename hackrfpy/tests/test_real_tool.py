@@ -134,3 +134,25 @@ def test_verify_script_finds_no_translation(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     rows = json.loads(next(tmp_path.glob("verify_*/result.json")).read_text())["rows"]
     assert {x["verdict"] for x in rows} == {"CLEAN"}
+
+
+@pytest.mark.parametrize("stats", [False, True])
+def test_receiver_stopped_from_another_thread(stats):
+    import threading
+    for tool in filter(None, (NEW, OLD)):
+        rx = HackRF(tools_dir=tool).open_receiver(100e6, RATE, buffer_stats=stats)
+        got = []
+        reader = threading.Thread(target=lambda: got.extend(len(b) for b in rx.blocks()),
+                                  daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 10
+        while not got and time.monotonic() < deadline:
+            time.sleep(0.01)
+        t0 = time.monotonic()
+        rx.stop()
+        assert time.monotonic() - t0 < 5
+        assert got and rx._proc.poll() is not None and not rx.is_alive()
+        reader.join(5)
+        assert not reader.is_alive()
+        if stats and tool == NEW:
+            assert rx.transfer_stats["totals"] is not None      # the real summary

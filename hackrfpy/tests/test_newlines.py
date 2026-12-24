@@ -105,16 +105,53 @@ def test_rare_newlines_decide_at_the_cap(monkeypatch):
     assert fix.translated is True and got == b"x\n" + b"y" * 2000 + b"\nz"
 
 
-def test_flush_returns_what_is_held_when_undecided():
+def test_a_stream_that_ends_undecided_is_repaired():
+    # 1 to 7 0x0A bytes, each after a 0x0D: too few to decide on the way, but
+    # one that didn't follow a 0x0D would have settled it as clean
     fix = NewlineRepair(True)
     assert fix.feed(b"a\r\nb") == b"a"
-    assert fix.flush() == b"\r\nb"
+    assert fix.flush() == b"\nb"
+    assert fix.report() == {"translated": True, "bytes_removed": 1}
+
+
+def test_flush_keeps_a_trailing_cr_and_leaves_no_evidence_alone():
+    fix = NewlineRepair(True)
+    assert fix.feed(b"a\r\nb\r") + fix.flush() == b"a\nb\r"
+    fix = NewlineRepair(True)                      # no 0x0A at all
+    assert fix.feed(b"ab\r") + fix.flush() == b"ab\r"
+    assert fix.report() == {"translated": None, "bytes_removed": 0}
+    fix = NewlineRepair(True)                      # one clean 0x0A decides it
+    assert fix.feed(b"a\r\nb\nc") + fix.flush() == b"a\r\nb\nc"
+    assert fix.translated is False
+
+
+@pytest.mark.parametrize("sigma, size", [(3, 4_000), (2.0, 2_000_000)])
+def test_short_and_weak_streams_survive_translation(sigma, size):
+    # what 1.3.0 got wrong: few 0x0A bytes, whether the stream is short or long
+    few = 0
+    for seed in range(6):
+        raw = np.round(np.random.default_rng(seed).normal(0, sigma, size)
+                       ).astype(np.int8).tobytes()
+        few += 1 <= raw.count(b"\n") < _newlines._EVIDENCE
+        fix, sent = NewlineRepair(True), _translate(raw)
+        got = b"".join(fix.feed(sent[i:i + 65536]) for i in range(0, len(sent), 65536))
+        assert got + fix.flush() == raw
+    assert few >= 2, "the case under test didn't occur"
 
 
 # ---- through the library ---------------------------------------------------
 @pytest.fixture
 def windows(monkeypatch):
     monkeypatch.setattr(_newlines, "ENABLED", True)
+
+
+def test_a_repair_decided_at_the_end_warns_and_is_reported(stub_device, windows, caplog):
+    raw = bytes([1, 2, 10, 4, 5, 6, 10, 8]) + bytes([3, 4]) * 100
+    h = stub_device(transfer=dict(emit_bytes=_translate(raw)))
+    iq = h.capture_array(1e8, 8e6, num_samples=len(raw) // 2)
+    assert h.encode_iq(iq) == raw
+    assert h.last_newline_repair == {"translated": True, "bytes_removed": 2}
+    assert "text mode" in caplog.text
 
 
 def test_capture_array_repairs(stub_device, windows, caplog):

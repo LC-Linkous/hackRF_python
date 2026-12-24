@@ -17,9 +17,9 @@ meta = read_sigmf_meta('fm_2Msps.iq')
 
 ## Files
 
-- `fm_2Msps.iq`
+- `fm_2Msps.iq`  *(tuned to 98.0 MHz; the station is at 98.1 MHz, +100 kHz from the centre, so shift by -100 kHz before demodulating)*
 - `fm_sweep.csv`
-- `ism433_2Msps.iq`  *(burst captured)*
+- `ism433_2Msps.iq`  *(no burst: a steady narrow tone at +80 kHz, about 25 dB above the noise)*
 - `ism433_sweep.csv`
 - `ism915_2Msps.iq`  *(noise-floor reference)*
 - `ism915_sweep.csv`

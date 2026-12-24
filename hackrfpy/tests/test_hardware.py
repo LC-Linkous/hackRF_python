@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 
 from hackrfpy import HackRF, load_iq, read_sigmf_meta
+from hackrfpy.exceptions import HackRFDeviceError
 
 # A small, USB-friendly capture config used across tests. 2 Msps keeps data
 # volume low; FM center is always legal to receive and usually has signal.
@@ -288,3 +289,40 @@ def test_persistent_receiver_amortizes_startup():
     assert len(b) == 100_000
     assert not np.all(a == 0)        # real signal
     assert a.dtype == np.complex64
+
+
+@pytest.mark.hardware
+@pytest.mark.parametrize("how", ["read", "blocks", "callback"])
+def test_receiver_stops_from_another_thread(how):
+    # the board must be free again the moment stop() returns
+    import threading
+    h = HackRF()
+    for _ in range(2):
+        rx, got = h.open_receiver(RX_FREQ, RX_RATE, buffer_stats=True), []
+
+        def consume(rx=rx, got=got):
+            if how == "read":
+                while not got or got[-1] == 20_000:
+                    try:
+                        got.append(len(rx.read(20_000)))
+                    except HackRFDeviceError:           # stopped between reads
+                        break
+            elif how == "blocks":
+                for b in rx.blocks():
+                    got.append(len(b))
+            else:
+                rx.callback(lambda b, n: got.append(len(b)))
+
+        reader = threading.Thread(target=consume, daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 10
+        while not got and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert got, "no samples arrived"
+        t0 = time.monotonic()
+        rx.stop()
+        assert time.monotonic() - t0 < 5
+        assert not rx.is_alive() and rx.transfer_stats is not None
+        reader.join(5)
+        assert not reader.is_alive()
+        assert len(h.capture_array(RX_FREQ, RX_RATE, 10_000)) == 10_000

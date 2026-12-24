@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from subprocess import Popen
 from typing import Any, Callable, Protocol
 
 import numpy as np
@@ -46,7 +47,8 @@ class HostOps(Protocol):
              text: bool = ..., check: bool = ..., print_cmd: bool = ...,
              kind: str = ..., read_samples: int = ...,
              on_stderr: Callable[[str], None] | None = ...,
-             uninterruptible: bool = ...) -> Any: ...
+             uninterruptible: bool = ...,
+             on_start: Callable[[Popen[Any]], None] | None = ...) -> Any: ...
     def _stats_supported(self) -> bool: ...
     def _record_transfer_stats(self, text: str, *,
                                expected: bool) -> None: ...

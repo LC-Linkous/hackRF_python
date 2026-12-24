@@ -23,6 +23,11 @@
 #   typical signals). Bytes before the first 0x0A are the same either way, so
 #   only data from that point on is held back while deciding.
 #
+#   A stream that ends with fewer (short, or a weak signal) counts as
+#   translated too: every 0x0A it had followed a 0x0D, and one that didn't
+#   would have settled it as clean. The cost is a rare wrong guess on a clean
+#   stream whose only 0x0A follows a 0x0D by chance.
+#
 #
 #   Author(s): Lauren Linkous
 ##--------------------------------------------------------------------\
@@ -65,8 +70,14 @@ class NewlineRepair:
         return self._decide(buf)
 
     def flush(self) -> bytes:
-        # end of stream: whatever is held goes out as it is
-        out, self._held = self._held, b""
+        # End of stream. Still undecided with a 0x0A seen: see the header.
+        out = b""
+        if self.translated is None and self._seen:
+            self.translated = True
+            buf, self._held = self._held, b""
+            out = self._undo(buf)
+        # a 0x0D held back in case a 0x0A followed is real data after all
+        out, self._held = out + self._held, b""
         return out
 
     def _undo(self, buf: bytes) -> bytes:
@@ -112,16 +123,22 @@ def repaired(inner: Iterable[bytes], repair: NewlineRepair,
              ) -> Generator[bytes, None, None]:
     """Wrap a raw `-r -` chunk stream; closing this closes the inner one."""
     announced = False
+
+    def announce() -> None:
+        nonlocal announced
+        if repair.translated and not announced:
+            announced = True
+            if on_detect is not None:
+                on_detect(repair)
+
     try:
         for chunk in inner:
             out = repair.feed(chunk)
-            if repair.translated and not announced:
-                announced = True
-                if on_detect is not None:
-                    on_detect(repair)
+            announce()
             if out:
                 yield out
         tail = repair.flush()
+        announce()                       # may only have been decided just now
         if tail:
             yield tail
     finally:

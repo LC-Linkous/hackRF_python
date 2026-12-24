@@ -80,14 +80,21 @@ BANDS = {
 }
 
 
-def _burst_ratio_db(iq):
-    # Peak-to-median magnitude: >~10 dB means something transmitted during
-    # the window; near 0 dB means the window is pure noise floor.
-    if not len(iq):
+BURST_DB = 6.0
+
+
+def _burst_ratio_db(iq, block=2000):
+    # Loudest block against the median block (1 ms each at 2 Msps), by mean
+    # power with the DC offset removed. Under 1 dB for noise or a steady
+    # carrier; BURST_DB or more means something switched on during the window.
+    # Not peak sample against median: in a million samples of pure noise the
+    # peak alone is about 12 dB up.
+    n = len(iq) // block
+    if n < 2:
         return 0.0
-    mag = np.abs(iq)
-    med = float(np.median(mag)) + 1e-9
-    return 10 * np.log10((float(mag.max()) / med) ** 2)
+    x = iq[:n * block] - np.mean(iq)
+    power = np.mean(np.abs(x.reshape(n, block)) ** 2, axis=1)
+    return float(10 * np.log10((power.max() + 1e-12) / (np.median(power) + 1e-12)))
 
 
 def _validate_capture(iq, expected_n, signal="continuous"):
@@ -121,7 +128,7 @@ def _validate_capture(iq, expected_n, signal="continuous"):
                              "burst)")
         if signal != "continuous":
             br = _burst_ratio_db(iq)
-            if br >= 10.0:
+            if br >= BURST_DB:
                 notes.append(f"activity detected (burst ratio {br:.0f} dB)")
         clip = float(np.mean(mag > 0.99))
         if clip > 0.01:
@@ -162,14 +169,14 @@ def collect_band(h, name, args, suspects, file_notes):
             # real capture -- so a bursty band's sample actually contains a
             # burst. Press a key fob / doorbell during the hunt to help.
             print(f"  hunting for a burst (up to {args.hunt_secs:g}s; "
-                  "trigger: peak > 3x median)...")
+                  f"trigger: a block {BURST_DB:g} dB above the median)...")
             import time as _time
             t0 = _time.time()
             while _time.time() - t0 < args.hunt_secs:
                 probe = h.capture_array(band["center"], args.sample_rate,
                                         int(args.sample_rate * 0.1),
                                         lna=args.lna, vga=args.vga)
-                if len(probe) and _burst_ratio_db(probe) >= 10.0:
+                if len(probe) and _burst_ratio_db(probe) >= BURST_DB:
                     print(f"  burst seen after {_time.time()-t0:.1f}s -- "
                           "capturing now")
                     break

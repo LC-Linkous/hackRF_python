@@ -23,6 +23,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import threading
+import time
 from types import TracebackType
 from typing import Any, Callable, Generator, Iterator, Literal
 
@@ -32,13 +35,22 @@ from ._host import HostOps
 from .exceptions import HackRFDeviceError
 
 
+class _Stopped(Exception):
+    # raised inside the stream when a child starts after stop() was called
+    pass
+
+
 class PersistentReceiver:
     """A long-lived receive stream: one child process, many reads.
 
     Returned by HackRF.open_receiver(). Consecutive read(n) calls are
     gapless (back-to-back samples from one continuous stream). Use as a
     context manager, or call stop(), to guarantee the child is reaped;
-    the atexit backstop and OS dead-man cover abnormal exits.
+    the atexit backstop covers a script that exits without doing so.
+
+    stop() and close() may be called from any thread, including while another
+    one is inside read(), blocks() or callback(). Reading itself is for one
+    thread at a time.
     """
     # A long-lived RX stream at one frequency. Created via
     # HackRF.open_receiver(...); use as a context manager so the child is
@@ -67,7 +79,14 @@ class PersistentReceiver:
         self.read_samples = read_samples
         self._gen: Generator[bytes, None, None] | None = None   # raw-bytes stream
         self._carry = b""           # leftover bytes between reads (odd splits)
-        self._closed = False
+        self._closed = False        # stop requested: nobody may start reading
+        # Held while the generator runs (or is being made). Python can't close
+        # a generator that is running in another thread, so stop() ends the
+        # child first, which makes the reader's pending read return.
+        self._lock = threading.Lock()
+        self._owner: int | None = None              # thread holding _lock
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stopped_inside = False   # stop() ran in the reading thread itself
         self.total_samples = 0      # cumulative samples served
         self.buffer_stats = buffer_stats
         # parse_transfer_stats() output, filled in when the stream ends (so
@@ -80,6 +99,14 @@ class PersistentReceiver:
 
     # ---- lifecycle ---------------------------------------------------------
     def _ensure_open(self) -> Generator[bytes, None, None]:
+        with self._lock:
+            self._owner = threading.get_ident()
+            try:
+                return self._open()
+            finally:
+                self._owner = None
+
+    def _open(self) -> Generator[bytes, None, None]:
         if self._closed:
             raise HackRFDeviceError(
                 "receiver is closed; construct a new PersistentReceiver "
@@ -112,7 +139,8 @@ class PersistentReceiver:
         self._fix = NewlineRepair()
         self._gen = repaired(h._run(argv, mode="stream",
                                     read_samples=self.read_samples,
-                                    on_stderr=on_stderr),
+                                    on_stderr=on_stderr,
+                                    on_start=self._on_start),
                              self._fix, h._newline_detected)
         # register on the live backstop so a dying script reaps it
         from .core import _LIVE
@@ -121,6 +149,32 @@ class PersistentReceiver:
         except Exception:
             pass
         return self._gen
+
+    def _on_start(self, proc: subprocess.Popen[bytes]) -> None:
+        # Publish the child, THEN check: stop() sets _closed and then looks for
+        # a child, so whichever comes second sees the other. This also covers
+        # a stop() during the wait between device-busy retries.
+        self._proc = proc
+        if self._closed:
+            raise _Stopped
+
+    def _next(self, gen: Generator[bytes, None, None]) -> bytes | None:
+        # One raw chunk; None at the end of the stream or once stopped.
+        with self._lock:
+            if self._closed:
+                return None
+            self._owner = threading.get_ident()
+            try:
+                return next(gen, None)
+            except (_Stopped, HackRFDeviceError):
+                # after stop(), however the child ended is not a failure
+                if self._closed:
+                    return None
+                raise
+            finally:
+                self._owner = None
+                if self._stopped_inside:
+                    self._finish()
 
     def _on_stderr(self, text: str) -> None:
         self._h._record_transfer_stats(text, expected=self._uses_b)
@@ -136,27 +190,90 @@ class PersistentReceiver:
         self.close()
         return False
 
-    def close(self) -> None:
-        """Alias of stop()."""
-        if self._closed:
-            return
-        self._closed = True
+    def _finish(self) -> None:
+        # Call with _lock held, so the generator isn't running anywhere.
         if self._gen is not None:
             try:
                 self._gen.close()       # interrupts + reaps the child
-                if self._fix is not None:
-                    self.newline_repair = self._fix.report()
             except Exception:
                 pass
+            if self._fix is not None:
+                self.newline_repair = self._fix.report()
             self._gen = None
+        # only if that teardown was cut short, e.g. by a second Ctrl-C
+        self._end_child()
+        # keep the atexit backstop for as long as there is a child to stop
+        if not self._child_running():
+            try:
+                from .core import _LIVE
+                _LIVE.discard(self)
+            except Exception:
+                pass
+
+    def _child_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _signal_child(self, step: int) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        from .core import _interrupt
         try:
-            from .core import _LIVE
-            _LIVE.discard(self)
-        except Exception:
-            pass
+            if step == 0:
+                _interrupt(proc)
+            elif step == 1:
+                proc.terminate()
+            else:
+                proc.kill()
+        except OSError:
+            pass                        # it exited in between
+
+    def _end_child(self) -> None:
+        for step, wait in enumerate((2.0, 1.0, 1.0)):
+            self._signal_child(step)
+            until = time.monotonic() + wait
+            while self._child_running() and time.monotonic() < until:
+                time.sleep(0.02)
+            if not self._child_running():
+                return
+
+    def close(self) -> None:
+        """Alias of stop()."""
+        self._closed = True             # before looking for a child: _on_start
+        if self._owner == threading.get_ident():
+            # Inside our own read(), e.g. from a signal handler. The read can't
+            # move until we return, so end the child here and let the read
+            # tidy up when it resumes.
+            self._stopped_inside = True
+            self._end_child()
+            return
+        # Normally nobody is reading, or data is flowing and the reader lets go
+        # at the next chunk: then the generator does the usual clean teardown.
+        # If the reader stays blocked the child has stalled, so end it.
+        got = self._lock.acquire(timeout=0.25)
+        for step, wait in enumerate((2.0, 1.0, 2.0)):
+            if got:
+                break
+            self._signal_child(step)
+            got = self._lock.acquire(timeout=wait)
+        if not got:
+            self._h.warn("receiver: the reading thread did not let go of the "
+                         "stream in time; giving up waiting for it")
+            return
+        self._owner = threading.get_ident()
+        try:
+            self._finish()
+        finally:
+            self._owner = None
+            self._lock.release()
 
     def stop(self) -> None:
-        """Interrupt the child cleanly and reap it; returns (out, err, rc)."""
+        """Interrupt the child cleanly and reap it.
+
+        Safe to call from another thread while one is reading: that read
+        returns what it has, and blocks() and callback() end. Returns once the
+        child has exited, normally well under a second and at most about 5 s.
+        """
         # alias so PersistentReceiver works with the _LIVE backstop, which
         # calls .stop() on whatever it holds
         self.close()
@@ -167,11 +284,13 @@ class PersistentReceiver:
         # h.stop()`. This was MISSING: the resulting AttributeError was swallowed
         # by the backstop's bare `except Exception`, so an orphaned persistent
         # receiver was silently never reaped on interpreter shutdown.
-        return self._gen is not None and not self._closed
+        if self._closed:
+            return self._child_running()
+        return self._gen is not None
 
     # ---- data access -------------------------------------------------------
     def read(self, n_samples: int) -> np.ndarray:
-        """Return up to n complex64 samples (fewer only if the stream ended).
+        """Return n complex64 samples (fewer if the stream ended or was stopped).
 
         Consecutive reads are gapless: back-to-back samples from one
         continuous stream.
@@ -189,7 +308,7 @@ class PersistentReceiver:
         parts = [self._carry]
         have = len(self._carry)
         while have < need_bytes:
-            chunk = next(gen, None)
+            chunk = self._next(gen)
             if chunk is None:
                 break
             parts.append(chunk)
@@ -216,7 +335,7 @@ class PersistentReceiver:
         # asked, so the odd case is real. Carry the byte in self._carry,
         # the same buffer read() uses, so blocks() and read() can be mixed.
         gen = self._ensure_open()
-        for chunk in gen:
+        while (chunk := self._next(gen)) is not None:
             buf = self._carry + chunk
             cut = len(buf) - (len(buf) % 2)
             self._carry = buf[cut:]
