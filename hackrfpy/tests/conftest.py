@@ -99,6 +99,11 @@ if REJECT_B and "-B" in sys.argv:
 
 if HONOR_N and "-r" in sys.argv:
     # exactly -n samples, a byte pattern holding every value (0x0A included)
+    # An interrupt doesn't kill the real tool before its summary is out, and a
+    # consumer that has enough samples sends one, so don't let it here either.
+    for _s in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, _s):
+            signal.signal(getattr(signal, _s), lambda *a: None)
     _n = int(sys.argv[sys.argv.index("-n") + 1]) if "-n" in sys.argv else 65536
     _data = (bytes(range(256)) * (2 * _n // 256 + 1))[:2 * _n]
     _target = sys.argv[sys.argv.index("-r") + 1]

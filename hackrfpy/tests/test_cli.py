@@ -20,6 +20,7 @@
 import os
 import stat
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -519,19 +520,22 @@ def test_scan_buffer_stats(cli_env, working_transfer, capsys):
 def test_open_ended_rx_runs_until_ctrl_c(cli_env, working_transfer, monkeypatch, capsys):
     from hackrfpy import read_sigmf_meta
     working_transfer(honor_n=False, write_samples=1000, idle=True)
-    ticks, real_sleep = [], cli.time.sleep
+    out = str(cli_env.tmp / "open.iq")
+    ticks = []
 
     def fake_sleep(s):
         ticks.append(s)
-        real_sleep(s)                          # give the stub time to write
-        if len(ticks) == 3:
+        time.sleep(s)
+        written = os.path.isfile(out) and os.path.getsize(out) == 2000
+        if (len(ticks) >= 3 and written) or len(ticks) == 100:
             raise KeyboardInterrupt            # the user presses Ctrl-C
-    monkeypatch.setattr(cli.time, "sleep", fake_sleep)
-    out = str(cli_env.tmp / "open.iq")
+    # only cli's own name: patching time.sleep itself would also catch the
+    # sleeps inside subprocess, which a slow machine makes
+    monkeypatch.setattr(cli, "time", SimpleNamespace(sleep=fake_sleep))
     _run_cli(["rx", "-f", "100M", "-o", out, "--buffer-stats"])
     err = capsys.readouterr().err
     assert "press Ctrl-C" in err and "stopped: 1000 samples" in err
-    assert ticks[:3] == [0.2] * 3               # it waited, instead of exiting
+    assert len(ticks) >= 3 and set(ticks) == {0.2}      # it waited, not exited
     assert read_sigmf_meta(out)["global"]["hackrfpy:sha256"]
 
 
@@ -814,7 +818,6 @@ def test_ctrl_c_does_not_stop_a_firmware_write(cli_env, tmp_path, monkeypatch,
 def test_terminal_ctrl_c_never_reaches_a_firmware_write(cli_env, tmp_path):
     import signal
     import subprocess
-    import time
     log = tmp_path / "flash.log"
     tool = os.path.join(cli_env.tools, "hackrf_spiflash")
     with open(tool, "w") as f:
