@@ -55,8 +55,9 @@ def _tx(h, tmp_path):
 def test_bad_duration_never_launches(stub_device, children, tmp_path, bad):
     h = stub_device(transfer=dict(idle=True))
     src = _tx(h, tmp_path)
-    with pytest.raises(HackRFValueError):
-        h.transmit(100e6, 8e6, src, duration=bad)
+    for rate in (8e6, 2e6):
+        with pytest.raises(HackRFValueError):
+            h.transmit(100e6, rate, src, duration=bad)
     with pytest.raises(HackRFValueError):
         h.transmit_cw(100e6, 8e6, max_duration=bad)
     assert children == []

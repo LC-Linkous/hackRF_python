@@ -37,7 +37,8 @@ def _script(name, *args, cwd=None):
 
 @pytest.mark.parametrize("name", ["hackrfpy_diagnostics", "throughput_sweep",
                                   "soak_test", "gain_survey", "check_recording",
-                                  "verify_hackrf_stdout", "hrf_check"])
+                                  "verify_hackrf_stdout", "hrf_check",
+                                  "new_features_check"])
 def test_help(name):
     r = _script(name, "--help")
     assert r.returncode == 0, r.stderr

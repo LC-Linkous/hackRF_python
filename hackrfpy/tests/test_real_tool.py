@@ -115,6 +115,55 @@ def test_segment_start_times(tmp_path):
     assert 0 <= gap < 0.5, gap
 
 
+INFO = """#!/bin/sh
+echo 'hackrf_info version: 2026.01.3
+libhackrf version: 2026.01.3 (0.9)
+Found HackRF
+Index: 0
+Serial number: 0000000000000000457863c82f3a1b5f
+Board ID Number: 2 (HackRF One)
+Firmware Version: 2026.01.3 (API:1.10)
+Part ID Number: 0xa000cb3c 0x00614f5e'
+"""
+
+
+@pytest.mark.parametrize("answers, sends", [("", False), ("wired\ndummy load\nno\n", True)])
+def test_new_features_check(tmp_path, monkeypatch, answers, sends):
+    # the hardware check itself, on the simulated board. It transmits and powers
+    # the antenna port only after its question is answered.
+    import zipfile
+    if sends:                   # a wire: any board that starts gives the pulse
+        monkeypatch.setenv("FAKE_TRIGGER", str(tmp_path / "wire"))
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for f in os.listdir(NEW):
+        os.symlink(os.path.join(NEW, f), tools / f)
+    (tools / "hackrf_info").write_text(INFO)
+    (tools / "hackrf_info").chmod(0o755)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, "tools/new_features_check.py", "--tools-dir",
+                        str(tools), "--out", str(tmp_path / "out"), "--tx", "433.92M",
+                        "--bias-tee", "--trigger-from", "1b5f"],
+                       input=answers, capture_output=True, text=True, cwd=root, timeout=300)
+    with zipfile.ZipFile(next((tmp_path / "out").glob("*new_features*.zip"))) as z:
+        report = json.loads(z.read("report.json"))
+        text = "".join(z.read(n).decode() for n in z.namelist() if not n.startswith("iq/"))
+        assert "iq/ours.wav" in z.namelist()
+    assert "457863c82f3a1b5f" not in text and "0xa000cb3c" not in text
+    state = {c["id"]: (c["status"], c["notes"]) for c in report["checks"]}
+    assert r.returncode == 0 and not [v for v in state.values() if v[0] == "FAIL"], state
+    argvs = [p["argv"] for c in report["checks"] for p in c["data"].get("processes", [])]
+    assert any("-t" in a or "-c" in a for a in argvs if "transfer" in a[0]) is sends
+    assert ("tx_stream" in state) is sends
+    pulse = [c for c in report["checks"] if c["id"] == "trigger_pulse"]
+    assert len(pulse) == sends
+    if pulse:                   # it waited, and the other board started it
+        assert pulse[0]["data"]["armed_s"] <= pulse[0]["data"]["other_started_s"]
+        assert pulse[0]["data"]["lag_samples"] is not None
+    assert "bias_tee" not in state
+    assert not [a for a in argvs if "-p" in a and a[a.index("-p") + 1] != "0"]
+
+
 @pytest.mark.skipif(not OLD, reason="HACKRFPY_REAL_TOOL_OLD not set")
 def test_old_tools_without_b(tmp_path):
     h = HackRF(tools_dir=OLD)

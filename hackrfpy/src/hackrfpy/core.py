@@ -490,6 +490,11 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
     probed handle. Receive works immediately; transmitting requires the
     deliberate set_mode('tx') arming step. NOT thread-safe: one instance
     per thread (see the class comment below and the README).
+
+    tx_text_workaround=False: on Windows, don't alter the samples of
+    transmit_array() and transmit_stream(). Only for a hackrf_transfer that
+    reads its input as binary; see "How hackrf_transfer -t - behaves" in the
+    README.
     """
     # THREAD SAFETY: a HackRF instance is NOT safe to share across threads.
     # Methods mutate per-instance state without locks -- last_params readback,
@@ -501,7 +506,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
     # 1.0 and is recorded here rather than "fixed" because the right fix
     # (locking) would serialize the interesting operations anyway.
     def __init__(self, tools_dir: str | None = None, verbose: bool = False,
-                 serial: str | None = None) -> None:
+                 serial: str | None = None, *,
+                 tx_text_workaround: bool = True) -> None:
         # ---- feedback ----
         # via set_verbose so that HackRF(verbose=True) wires up the console
         # handler exactly like an explicit set_verbose(True) call would.
@@ -543,6 +549,11 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # backoff absorb it; set busy_retries=0 to fail immediately.
         self.busy_retries = 3
         self.busy_backoff = 0.25         # seconds; doubles per attempt
+        # Windows, transmit_array/_stream: alter the few samples that
+        # hackrf_transfer would lose by reading its input as text (_txfeed.py).
+        # TEMPORARY, until its releases read binary (upstream PR 1839). False is
+        # for a tool that does: it can't be detected before transmitting.
+        self.tx_text_workaround = tx_text_workaround
 
         # ---- parameter readback ----
         # Populated by every validated operation with the ACTUAL values used

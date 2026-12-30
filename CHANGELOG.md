@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
 Antenna port power for live receiving, and the fixes from an audit of the whole
 library. Upgrade if you transmit: several time limits did not hold.
 
@@ -42,7 +44,7 @@ library. Upgrade if you transmit: several time limits did not hold.
   warms up. Off by default.
 - `hackrf_biast`: `bias_tee_reset()`, `bias_tee_power()` and `bias_tee_rules()`,
   and `hrf biast`. Rules that can leave the port powered need `confirm=True`.
-- Hardware trigger: `trigger=True` with `trigger_timeout` and `on_armed` on
+- **Experimental:** hardware trigger, `trigger=True` with `trigger_timeout` and `on_armed` on
   `capture()`, `transmit()` and `transmit_cw()`, and `--trigger`.
 - Crystal correction: `ppm=` on receive and transmit, in hackrfpy or, with
   `ppm_native=True`, by `hackrf_transfer -C`; `ppm_error()`; `--ppm`.
@@ -66,8 +68,20 @@ library. Upgrade if you transmit: several time limits did not hold.
   `hrf wav`. `load_iq()` reads them. The README describes how `-w` and `-t -`
   behave by themselves.
 - `write_sigmf_meta(header_bytes=)`.
+- `HackRF(tx_text_workaround=False)` and `hrf tx - --no-text-workaround`, for a
+  `hackrf_transfer` that reads its input as binary on Windows. See Known limits.
+- A warning when `hackrf_transfer` ends before everything from
+  `transmit_array()` or `transmit_stream()` was transmitted.
+- `tools/new_features_check.py` tries all of this on a real board.
 - User presets may write frequencies as "433.92M".
 - `hrf sweep -o -` writes to stdout, like `hrf rx -o -`.
+
+### Fixed: transmitting, found on a real board
+- The end of a transmission below 4 Msps was cut off by development builds of
+  hackrf-tools since May 2026. `transmit_array()` and `transmit_stream()` send
+  zeros after it, `transmit()` warns and says how much is missing.
+- `transmit_stream()` did not notice that its source had stopped, and stayed on
+  the air until `duration`. It ends after 1.5 seconds without samples.
 
 ### Fixed: antenna power
 - Every command now sends `-p 0` or `-p 1`. Nothing was sent when off, and 2026.01
@@ -152,6 +166,12 @@ library. Upgrade if you transmit: several time limits did not hold.
   they used to skip.
 
 ### Known limits
+- Antenna port power has not been measured with a voltmeter yet, on or off; only
+  the commands are confirmed on a real board. Measure yours before you connect
+  anything that DC could damage.
+- The hardware trigger is experimental: a start on a real pulse is not tested.
+- On Windows, `transmit_array()`, `transmit_stream()` and `hrf tx -` change up to
+  1 % of the bytes by one step of 128, a temporary way around hackrf issue 1838.
 - On Windows with hackrf-tools older than 2026.01.1, stopping early kills the
   tool, so antenna power can stay on. Those versions do not handle Ctrl-Break.
   See "Antenna port power" in the README.
@@ -731,7 +751,8 @@ Initial public release.
 - Validation layer with hard-range checks, gain snapping to real device steps,
   and a parameter readback (`last_params`) reflecting the values actually used.
 
-[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.1...HEAD
+[Unreleased]: https://github.com/LC-Linkous/hackRF_python/compare/V1.4.0...HEAD
+[1.4.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.1...V1.4.0
 [1.3.1]: https://github.com/LC-Linkous/hackRF_python/compare/V1.3.0...V1.3.1
 [1.3.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.2.0...V1.3.0
 [1.2.0]: https://github.com/LC-Linkous/hackRF_python/compare/V1.1.0...V1.2.0

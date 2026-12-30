@@ -91,7 +91,7 @@ class CaptureMixin(HostOps):
             like that of an older setup; the result is the same.
         explicit_tuning: (if_hz, lo_hz, "bypass" | "low" | "high"), to choose the
             mixer frequencies and filter yourself (-i -o -m). Must add up to freq.
-        trigger: start on a pulse at the board's trigger input (-H) and return
+        trigger: EXPERIMENTAL. Start on a pulse at the board's trigger input (-H) and return
             when done. Raises HackRFDeviceError if none comes within
             trigger_timeout seconds; None waits for ever. on_armed() is called,
             up to a second late, once the board is waiting. Needs

@@ -56,7 +56,7 @@ The primary GitHub: [https://github.com/LC-Linkous/hackRF_python](https://github
     * [Sweep](#sweep)
     * [Antenna port power](#antenna-port-power)
     * [Crystal correction (ppm)](#crystal-correction-ppm)
-    * [Hardware trigger](#hardware-trigger)
+    * [Hardware trigger (experimental)](#hardware-trigger)
     * [Explicit tuning](#explicit-tuning)
     * [WAV files](#wav-files)
     * [Transmit](#transmit)
@@ -269,7 +269,7 @@ hackRF_python/                  repo root (this README, CITATION, etc.)
 │   │   ├── collect_sample_data.py   real sample-data collector (read-only)
 │   │   ├── fm_demod_to_wav.py       capture -> audible WAV (downstream demo)
 │   │   └── sample_data/             committed real recordings + SigMF + README
-│   ├── tools/                    receive-only diagnostics and checking scripts
+│   ├── tools/                    diagnostics and checking scripts
 │   └── tests/
 │       ├── conftest.py           cross-platform stub-binary factory
 │       ├── collect_real_data.py  freezes real tool output as fixtures
@@ -576,7 +576,7 @@ fc = meta["captures"][0]["core:frequency"]
 
 ### Diagnostics and Checking Tools
 
-`hackrfpy/tools/` holds receive-only scripts for checking a setup and reporting problems: a full diagnostics run that produces a bug-report zip, a sweep that finds the highest sample rate your computer keeps up with, a multi-hour soak test, a gain survey, a recording checker, and a standalone check for the Windows `hackrf_transfer` stdout bug. See `hackrfpy/tools/README.md`. When reporting a bug, attach the zip from `uv run python tools/hackrfpy_diagnostics.py`.
+`hackrfpy/tools/` holds scripts for checking a setup and reporting problems: a full diagnostics run that produces a bug-report zip, a sweep that finds the highest sample rate your computer keeps up with, a multi-hour soak test, a gain survey, a recording checker, a standalone check for the Windows `hackrf_transfer` stdout bug, and a check of the newest features. They only receive, except for two parts of the last one (`--tx`, `--bias-tee`) that have to be asked for. See `hackrfpy/tools/README.md`. When reporting a bug, attach the zip from `uv run python tools/hackrfpy_diagnostics.py`.
 
 ### Sample Data (no board required)
 
@@ -611,7 +611,7 @@ The `examples/` directory has end-to-end scripts you can run against a board (al
 | `waterfall_realtime.py` | Live spectrum waterfall (needs the `[plotting]` extra). |
 | `waterfall_persistent.py` | Single-frequency FFT waterfall over time, driven by a persistent receiver — the complement to the sweep waterfall (one channel evolving vs. a wide band). Needs the `[plotting]` extra. |
 | `persistent_capture.py` | Gapless back-to-back segments at one frequency from one long-lived receive process — contrast with `capture(segment_secs=...)`, whose files have a short re-open gap. |
-| `triggered_capture.py` | Record on a hardware trigger: one board starts another, or other equipment does. |
+| `triggered_capture.py` | **Experimental.** Record on a hardware trigger: one board starts another, or other equipment does. |
 | `crystal_correction.py` | Measure the board's `ppm` with a known carrier, and check the correction. |
 | `antenna_power_off.py` | Make sure the antenna port carries no DC. |
 | `sweep_ranges_compare.py` | Speed and readings of `monitor_frequencies` with and without `split_ranges`, side by side. |
@@ -726,6 +726,8 @@ with h.open_receiver(100e6, 8e6) as rx:
 
 **Only use it with equipment made for it.** Some antennas are a short circuit for DC.
 
+> **Not measured yet (1.4.0).** On a real HackRF One we have confirmed the *commands*: every receive and sweep without `bias_tee` tells the board to switch the power off. We have **not** put a voltmeter on the connector, with the power on or off. The voltage above and what is said below about when the power goes off come from the HackRF documentation and the source code. Until this note is gone, measure your own board before you connect anything that DC could damage. `tools/new_features_check.py --bias-tee` guides you through it, and we'd be glad to have the result.
+
 hackrfpy also says "off" to the board on every call without `bias_tee`. That matters with 2026.01 firmware, which remembers that power was on and applies it again on the next run unless told otherwise. **Other programs may not do this: unplug the board after using `bias_tee` before you connect an antenna that isn't made for DC.** On that firmware `hackrf_sweep` sends the setting just after it starts, so the first sweep after a change may still run with the previous one.
 
 The board switches the power off when the `hackrf_*` tool tells it to go idle, which the tool does as it exits normally. **If the tool is killed instead, the power can stay on:**
@@ -767,6 +769,8 @@ h.capture(441e6, 8e6, num_samples=8_000_000, ppm=ppm)
 * `hackrf_sweep` has no such option and tunes in whole MHz, so sweeps are not corrected.
 
 ### Hardware trigger
+
+> **Experimental (1.4.0).** Tested on a real HackRF One: waiting, giving up after `trigger_timeout`, and that the board works normally afterwards. **Not tested yet: a start on a real pulse**, and with it the timing between two boards; so far that ran only on a simulated board. How it is called may still change. If you have a second HackRF or a pulse source, `tools/new_features_check.py --trigger-from SERIAL` or `--trigger` tries it and writes a report.
 
 `trigger=True` on `capture`, `transmit` and `transmit_cw` (`--trigger`) starts on a pulse at the board's trigger input (`hackrf_transfer -H`). Every HackRF sends such a pulse whenever it starts, so one board can start others to within one sample period; other equipment can give it too.
 
@@ -827,6 +831,7 @@ What hackrfpy adds to `wav_native`: the name the tool chose is in `last_params["
 * **Signature:** `transmit(freq, sample_rate, source, *, txvga=20, amp=False, bias_tee=False, baseband_bw=None, repeat=False, num_samples=None, duration=None, max_duration=None, print_cmd=False, ppm=0.0, ppm_native=False, explicit_tuning=None, trigger=False, trigger_timeout=30.0, on_armed=None)`
 * **Aliases:** `tx`, `transmit_file`
 * **Notes:** **requires TX mode** (the gate). `max_duration` is a ceiling on every transmit, however else it is bounded. Frequency is not policed; the TX VGA ceiling guards against a fat-finger.
+    * **The end of a file can go missing** with development builds of hackrf-tools since May 2026 (`hackrf_info` says `git-...`), below 4 Msps: up to about 0.1 s ([why](#how-hackrf_transfer--t---behaves)). hackrfpy has the board count and warns with the amount. Use a release, `transmit_array()`, or 0.4 s of zeros at the end of the file.
 
 #### `transmit_cw`
 * **Builds:** `hackrf_transfer -c <amplitude> -f <hz> -s <sps> -x <txvga> -a <0|1> -b <bw> -p <0|1> [-F]`
@@ -848,20 +853,25 @@ h.transmit_array(433.92e6, 2e6, tone, txvga=4, repeat=True, duration=2)   # into
 #### `transmit_stream`
 * **Builds:** the same
 * **Signature:** `transmit_stream(freq, sample_rate, blocks, *, duration, buffer_secs=0.5, txvga=20, amp=False, bias_tee=False, baseband_bw=None, print_cmd=False, ppm=0.0, ppm_native=False, explicit_tuning=None)`
-* **Notes:** sends samples while they are being made. `blocks` is any iterable, such as a generator, of arrays like the above, of any length. **Requires TX mode and a `duration`**; it ends earlier if `blocks` does. `hrf tx -` does this with raw int8 I/Q that another program pipes in.
+* **Notes:** sends samples while they are being made. `blocks` is any iterable, such as a generator, of arrays like the above, of any length. **Requires TX mode and a `duration`**, the length of the signal; it ends earlier if `blocks` does. `hrf tx -` does this with raw int8 I/Q that another program pipes in.
     * `blocks` runs in a thread of its own and has to be faster than `sample_rate`. `buffer_secs` is how much is made before the transmission starts and then kept ready: more hides longer pauses, but what is sent is that much older.
     * If it falls behind, the board sends silence and you get a warning afterwards. `last_transfer_stats["overruns"]` is the number of such gaps, `None` if the tool can't count them (before 2022.09.1).
-    * An exception in `blocks`, or a second without samples, ends the transmission and is raised. However late `blocks` is, the call ends within a few seconds of `duration`.
+    * An exception in `blocks`, or 1.5 seconds without samples, ends the transmission and is raised. However late `blocks` is, the call ends within a few seconds of `duration`.
     * `examples/transmit_generated.py` sends a sliding tone this way, into a dummy load.
 
 #### How `hackrf_transfer -t -` behaves
+
+> **On Windows, hackrfpy for now does not send exactly your samples.** `hackrf_transfer` loses some byte values there, so `transmit_array()`, `transmit_stream()` and `hrf tx -` change the samples that contain them by one step of 128 (0.4 to 1 % of the bytes, `last_transfer_stats["samples_adjusted"]` counts them). This is a **temporary deviation** around a bug in the tool, reported as [hackrf #1838](https://github.com/greatscottgadgets/hackrf/issues/1838) with a fix proposed in [#1839](https://github.com/greatscottgadgets/hackrf/pull/1839). Without it nearly everything would be lost: on a real board, 17,696 of 4,000,000 bytes were played. Files sent with `transmit()`, and Linux and macOS, are not affected.
+>
+> **With a `hackrf_transfer` that has the fix, switch it off** to send every sample unchanged: `HackRF(tx_text_workaround=False)`, or `hrf tx - --no-text-workaround`. hackrfpy can't detect this by itself, so it stays on unless you say so. If you switch it off and the tool does need it, a warning says that not everything was transmitted (hackrf-tools 2022.09.1 and newer). `tools/new_features_check.py --tx` tells which kind you have. Once fixed releases are out, the default will change.
 
 This is what the two methods above work around. It matters if you pipe into the tool yourself:
 
 | The tool by itself | With hackrfpy |
 |---|---|
 | Holds four blocks of 256 KiB: 65 ms at 8 Msps, 26 ms at 20. After that the board sends zeros until more arrives, and only `-B` tells. | A buffer you choose, filled before the start; gaps are counted and reported. |
-| After one second without samples it gives up, but then waits for the input again and can hang, with the board still in transmit mode. | Ended, and `HackRFDeviceError` raised. |
+| If the samples stop coming it hangs, with the board transmitting silence. With `-B` it never notices, because reading the counters has to wait for the same USB thread; without `-B` it gives up after a second and then hangs. | Ended after 1.5 seconds without samples, and `HackRFDeviceError` raised. |
+| **Development builds since May 2026** (`hackrf_info` says `git-...`) stop 0.1 s after reading the end of the data, with up to three blocks still unsent. Below 4 Msps that is the last 0.1 s or so of the signal. Releases don't. | Below 4 Msps 0.2 s of zeros follow the signal, so that only those are lost. |
 | If the data ends exactly at the end of a block, it takes that for an empty file and stops at once: up to the last four blocks are never sent. | One zero sample is added in that case. |
 | Tools before 2022 never send the block in which the data ends, nor what they still hold. | Zeros are added, so that only those are lost. |
 | **On Windows the input is read as text.** A byte of value 26 ends it, and of the bytes 13, 10 the 13 is lost, which swaps I and Q from there on. Both are ordinary sample values, so real signals break off almost at once. | Samples with a 26, or with a 10 after a 13, are changed by one step of 128 (typically 0.4 to 1 % of the bytes). `last_transfer_stats["samples_adjusted"]` counts them. |
@@ -1097,6 +1107,7 @@ hrf mode tx
 hrf tx signal.iq -f 433.92M -s 8M -x 20
 hrf tx signal.iq -f 433.92M -s 8M -R --max-duration 30   # repeat needs a time cap
 my_modulator | hrf tx - -f 433.92M -s 2M -d 10   # raw int8 I/Q piped in; needs a time cap
+                                  # Windows: --no-text-workaround, see transmit_stream
 hrf tx --cw -f 433.92M -s 2M -d 2 # bounded CW test tone; -d is mandatory
 
 # device management (options after hrf's own go to the hackrf_* tool unchanged)

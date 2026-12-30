@@ -183,7 +183,7 @@ The [main GitHub repository](https://github.com/LC-Linkous/hackRF_python) provid
 > The two waterfall examples require the optional plotting dependencies:
 > `pip install "hackrfpy[plotting]"`
 
-**Diagnostics** (in the GitHub repo's `hackrfpy/tools/`, not installed by pip): receive-only scripts that check a setup on real hardware and collect bug-report data, including the highest sample rate your computer keeps up with and a checker for saved recordings. When reporting a bug, attach the zip from `tools/hackrfpy_diagnostics.py`.
+**Diagnostics** (in the GitHub repo's `hackrfpy/tools/`, not installed by pip): scripts that check a setup on real hardware and collect bug-report data, including the highest sample rate your computer keeps up with and a checker for saved recordings. When reporting a bug, attach the zip from `tools/hackrfpy_diagnostics.py`.
 
 ## Documentation
 

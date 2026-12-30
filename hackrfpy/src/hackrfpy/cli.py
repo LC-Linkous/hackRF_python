@@ -201,7 +201,8 @@ def _add_tuning(sp: argparse.ArgumentParser) -> None:
                     help="choose the mixer frequencies yourself; FILTER is "
                          "bypass, low or high, and it must add up to -f")
     sp.add_argument("--trigger", action="store_true",
-                    help="start on a pulse at the board's trigger input")
+                    help="start on a pulse at the board's trigger input "
+                         "(experimental)")
     sp.add_argument("--trigger-timeout", dest="trigger_timeout", type=float,
                     default=C.TRIGGER_TIMEOUT,
                     help="give up after this many seconds without one "
@@ -316,6 +317,7 @@ def _tx_from_stdin(h: HackRF, args: argparse.Namespace) -> None:
             whole = len(data) // 2 * 2
             rest = data[whole:]
             yield data[:whole]
+    h.tx_text_workaround = args.tx_text_workaround
     tuning = _tuning_options(args)
     h.transmit_stream(args.frequency, args.sample_rate, blocks(),
                       duration=min(limits), txvga=args.txvga, amp=args.amp,
@@ -486,6 +488,10 @@ class HackRFCLI:
         sp.add_argument("-d", "--duration", type=float)
         sp.add_argument("--max-duration", dest="max_duration", type=float,
                         help="hard time cap (s), enforced even for --repeat")
+        sp.add_argument("--no-text-workaround", dest="tx_text_workaround",
+                        action="store_false",
+                        help="tx - on Windows: send every sample unchanged; only "
+                             "for a hackrf_transfer that reads its input as binary")
         _add_tuning(sp)
 
         # sweep

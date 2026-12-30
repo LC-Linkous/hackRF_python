@@ -3,6 +3,9 @@
 #   hackrfpy  'examples/triggered_capture.py'
 #   Start a recording on a hardware trigger (hackrf_transfer -H).
 #
+#   EXPERIMENTAL: waiting and giving up are tested on a HackRF One, starting on a
+#   real pulse is not yet. Please report how it goes.
+#
 #   Two boards, started together to within one sample period:
 #     uv run python examples/triggered_capture.py --waiting 457863c82f3a1b5f \
 #         --starting 88869dc3 -f 98.1M

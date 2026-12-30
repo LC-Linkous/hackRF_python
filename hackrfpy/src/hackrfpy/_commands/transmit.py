@@ -22,12 +22,15 @@ from typing import Any, Callable, Iterable
 
 from .. import constants as C
 from .._host import HostOps
-from .._txfeed import PIPE_MARGIN, Feed, sample_bytes
+from .._txfeed import PIPE_MARGIN, SLOW_RATE, Feed, sample_bytes
 from ..exceptions import HackRFEnvironmentError, HackRFValueError
+from ..transfer_stats import parse_transfer_stats
 from ..wav import is_wav
 
 
 class TransmitMixin(HostOps):
+    last_transfer_stats: dict[str, Any] | None
+
     def transmit(self, freq: float, sample_rate: float, source: str, *,
                  txvga: int = 20, amp: bool = False, bias_tee: bool = False,
                  baseband_bw: float | None = None, repeat: bool = False,
@@ -52,7 +55,7 @@ class TransmitMixin(HostOps):
             like that of an older setup; the result is the same.
         explicit_tuning: (if_hz, lo_hz, "bypass" | "low" | "high"), to choose the
             mixer frequencies and filter yourself (-i -o -m). Must add up to freq.
-        trigger: start on a pulse at the board's trigger input (-H) and return
+        trigger: EXPERIMENTAL. Start on a pulse at the board's trigger input (-H) and return
             when done. Raises HackRFDeviceError if none comes within
             trigger_timeout seconds; None waits for ever. on_armed() is called,
             up to a second late, once the board is waiting. duration
@@ -104,6 +107,13 @@ class TransmitMixin(HostOps):
                 limits.append(max(1, os.path.getsize(source) // 2))
             return self._transmit_on_trigger(argv, sample_rate, limits,
                                              trigger_timeout, on_armed, print_cmd)
+        check: dict[str, Any] = {}
+        whole = 0 if print_cmd or sample_rate >= SLOW_RATE else self._ends_after(
+            source, sample_rate, repeat, num_samples, duration, max_duration)
+        if whole and self._stats_supported():
+            argv += ["-B"]          # the board counts, to see if all of it was sent
+            self._reset_transfer()
+            check["on_stderr"] = lambda text: self._check_sent(text, whole, sample_rate)
         if num_samples is not None:
             argv += ["-n", int(num_samples)]
 
@@ -112,11 +122,11 @@ class TransmitMixin(HostOps):
         bounds = [b for b in (duration, max_duration) if b is not None]
         if bounds:
             return self._run(argv, mode="timed", duration=min(bounds),
-                             print_cmd=print_cmd, kind="tx")
+                             print_cmd=print_cmd, kind="tx", **check)
         if num_samples is not None or not repeat:
             # bounded by file length or -n; runs to completion
             return self._run(argv, mode="blocking", print_cmd=print_cmd,
-                             kind="tx")
+                             kind="tx", **check)
         # repeat with no bound and no max_duration -> open-ended handle
         if print_cmd:
             self._run(argv, mode="blocking", print_cmd=True)
@@ -124,6 +134,36 @@ class TransmitMixin(HostOps):
         self.warn("open-ended repeat transmit with no max_duration; "
                   "caller must .stop() the returned handle.")
         return self._run(argv, mode="handle", kind="tx")
+
+    @staticmethod
+    def _ends_after(source: str, sample_rate: float, repeat: bool,
+                    num_samples: int | None, *bounds: float | None) -> int:
+        # samples after which the tool ends by itself; 0 if it may not
+        n = num_samples or 0
+        if not repeat:
+            in_file = os.path.getsize(source) // 2
+            n = min(n, in_file) if n else in_file
+        for b in bounds:
+            if b is not None and not (isinstance(b, (int, float))
+                                      and n / sample_rate + 2 < b < float("inf")):
+                return 0
+        return n
+
+    def _check_sent(self, text: str, whole: int, sample_rate: float) -> None:
+        # Development builds of hackrf-tools since May 2026 end too early: see
+        # _txfeed.py, which can add zeros for them to drop. A file can't.
+        stats = parse_transfer_stats(text)
+        self.last_transfer_stats = stats
+        if not stats["totals"]:
+            return
+        lost = 2 * whole - stats["totals"]["m0_bytes"]
+        if lost > 0:
+            self.warn(
+                f"the last {lost / 2 / sample_rate:.2f} s of {whole / sample_rate:.2f} s "
+                f"were NOT transmitted: this hackrf_transfer stops too early below "
+                f"4 Msps. Use a release of hackrf-tools instead of a development "
+                f"build, or transmit_array(), or put 0.4 s of zeros at the end of "
+                f"the file.")
 
     def transmit_array(self, freq: float, sample_rate: float, iq: Any, *,
                        txvga: int = 20, amp: bool = False, bias_tee: bool = False,
@@ -139,6 +179,8 @@ class TransmitMixin(HostOps):
             which needs a duration. Nothing is added where it repeats, so make
             it a whole number of cycles.
         duration: most seconds of signal to send.
+
+        Below 4 Msps up to 0.2 s of zeros follow, see the README.
 
         Uses hackrf_transfer -t - ; what is said about gaps, last_transfer_stats
         and Windows in transmit_stream() holds here too. For a hardware trigger
@@ -187,13 +229,14 @@ class TransmitMixin(HostOps):
         Blocks must come at sample_rate or faster. When they don't, the board
         sends silence until the next one, and afterwards there is a warning.
         last_transfer_stats["overruns"] is the number of those gaps, None if the
-        tool can't count them (before 2022.09.1). After a second without samples
-        hackrf_transfer gives up and this raises HackRFDeviceError. An exception
+        tool can't count them (before 2022.09.1). Over a second without
+        samples ends the transmission with HackRFDeviceError. An exception
         in blocks also ends the transmission, and is raised here.
 
         On Windows the tool reads its input as text, where some byte values are
         lost or end it. Samples that would be are changed by 1/128 at most;
-        last_transfer_stats["samples_adjusted"] counts them.
+        last_transfer_stats["samples_adjusted"] counts them. This is temporary;
+        HackRF(tx_text_workaround=False) turns it off for tools that are fixed.
 
         Blocks until the transmission is over. Uses hackrf_transfer -t - .
         """

@@ -20,12 +20,17 @@
 #     - It takes the end of the data for an empty file if it falls on the end of
 #       a block, and then stops without sending what it still holds. -> one more
 #       sample.
-#     - After a second without samples it gives up, and then hangs, waiting for
-#       samples. -> close the pipe, raise.
+#     - Without samples it hangs: with -B its statistics wait for the same USB
+#       thread as the samples do, so it never notices. Without -B it gives up
+#       after a second, and hangs then. -> notice here, close the pipe, raise.
+#     - Development builds since May 2026 (libhackrf fe060fd) stop 100 ms after
+#       reading the end, with up to three blocks unsent, which take longer than
+#       that below 4 Msps. -> zeros to drop.
 #     - Before 2022 it drops the block in which the data ends, and what it still
 #       holds. -> zeros to drop.
 #     - On Windows it reads the pipe in text mode: byte 26 ends the data, and 13
-#       10 loses the 13. -> avoid them, by one step of 128.
+#       10 loses the 13. -> avoid them, by one step of 128. Temporary: see
+#       HackRF.tx_text_workaround.
 #
 #
 #   Author(s): Lauren Linkous
@@ -48,6 +53,8 @@ BLOCK = 262144                  # TRANSFER_BUFFER_SIZE in libhackrf
 _PIECE = 32768
 TEXT_MODE = os.name == "nt"
 PIPE_MARGIN = 3.0               # seconds for the tool to open the board and end
+STARVED = 1.5                   # seconds without samples until we give up
+SLOW_RATE = 4e6                 # below it, three blocks last more than 100 ms
 _REPLAY = 4 * BLOCK             # enough to start again if the board was busy
 
 
@@ -100,13 +107,16 @@ class Feed:
                  limit: int | None, buffer_secs: float) -> None:
         self.h = h
         self.blocks = blocks
+        self.rate = sample_rate
+        self.starved: float | None = None       # since when the writer has nothing
         self.left = None if limit is None else 2 * limit
         n = max(_PIECE * 4, int(2 * sample_rate * buffer_secs))
         self.q: queue.Queue[bytes | None] = queue.Queue(n // _PIECE + 1)
         self.quit = threading.Event()
         self.error: BaseException | None = None
-        self.warned = False
+        self.warned = self.stalled = False
         self.adjusted = 0
+        self.payload: int | None = None         # bytes, once all are written
         self.sent: list[bytes | None] | None = []      # for a second attempt
         self.producer = threading.Thread(target=self._produce, daemon=True,
                                          name="hackrfpy-tx-producer")
@@ -158,12 +168,16 @@ class Feed:
 
     # ---- writer ------------------------------------------------------------
     def _items(self) -> Iterable[bytes | None]:
+        self.starved = None
         yield from list(self.sent or [])
         while not self.quit.is_set():
             try:
                 item = self.q.get(timeout=0.1)
             except queue.Empty:
+                if self.starved is None:
+                    self.starved = time.monotonic()
                 continue
+            self.starved = None
             if self.sent is not None:
                 self.sent.append(item)
                 if sum(len(x) for x in self.sent if x) > _REPLAY:
@@ -172,11 +186,11 @@ class Feed:
 
     def _write(self, pipe: Any, lock: threading.Lock, old: bool) -> None:
         total, last = 0, 0
-        self.adjusted = 0
+        self.adjusted, self.payload = 0, None
 
         def put(data: bytes) -> None:
             nonlocal total, last
-            if TEXT_MODE:
+            if TEXT_MODE and self.h.tx_text_workaround:
                 data, n = text_mode_safe(data, last)
                 self.adjusted += n
             with lock:
@@ -189,10 +203,12 @@ class Feed:
                 if item is not None:
                     put(item)
                     continue
+                self.payload = total
                 if old:
                     pad = -total % BLOCK + 5 * BLOCK
                 else:
-                    pad = 0 if total % BLOCK else 2
+                    pad = 3 * BLOCK if self.rate < SLOW_RATE else 0
+                    pad += 0 if (total + pad) % BLOCK else 2
                 for i in range(0, pad, _PIECE):
                     put(bytes(min(_PIECE, pad - i)))
                 break
@@ -238,14 +254,21 @@ class Feed:
             self.quit.set()
         stats = parse_transfer_stats(text)
         stats["samples_adjusted"] = self.adjusted
+        stats["stalled"] = stats["stalled"] or self.stalled
         h.last_transfer_stats = stats
         if stats["stalled"]:
-            raise HackRFDeviceError("no samples arrived for a second, so "
-                                    "hackrf_transfer gave up")
+            raise HackRFDeviceError("no samples arrived for over a second")
         if not cut and rc not in (0, None):
             raise HackRFDeviceError(f"hackrf_transfer exited {rc}: {text.strip()}")
         if cut and late_is_error:
             raise HackRFDeviceError("hackrf_transfer did not finish in time")
+        played = (stats["totals"] or {}).get("m0_bytes")
+        if not cut and (self.payload is None
+                        or played is not None and played < self.payload):
+            h.warn("hackrf_transfer ended before all samples were transmitted." + (
+                " It reads its input as text: switch the workaround on again "
+                "(tx_text_workaround=True, or no --no-text-workaround)."
+                if TEXT_MODE and not h.tx_text_workaround else ""))
         if stats["overruns"]:
             h.warn(f"the transmission has {stats['overruns']} gap(s): samples "
                    f"did not arrive in time. A longer buffer_secs, a lower "
@@ -257,13 +280,16 @@ class Feed:
         lock, pipe = threading.Lock(), handle._proc.stdin
         writer = threading.Thread(target=self._write, args=(pipe, lock, old),
                                   daemon=True, name="hackrfpy-tx-writer")
-        t0, cut = time.monotonic(), False
+        t0, cut, stalled = time.monotonic(), False, False
         try:
             writer.start()
             while handle.is_alive() and self.error is None and not cut:
                 time.sleep(0.01)
-                # it has given up, but still waits for samples to end
-                if b"Couldn't transfer" in b"".join(list(handle._err_chunks)):
+                since = self.starved
+                stalled = (since is not None and time.monotonic() - since > STARVED
+                           # it has given up, but still waits for samples to end
+                           or b"Couldn't transfer" in b"".join(list(handle._err_chunks)))
+                if stalled:
                     break
                 cut = time.monotonic() - t0 >= wall
         finally:
@@ -280,4 +306,5 @@ class Feed:
                 handle.stop()
         out, err, rc = handle.wait()
         writer.join(timeout=2)
+        self.stalled = stalled
         return out, err, rc, cut

@@ -70,7 +70,7 @@ def test_everything_arrives(stub_device, tmp_path):
     h = stub_device(transfer=dict(sink=str(got), help_text="Usage: [-B]\n"))
     h.set_mode("tx")
     data = _noise(300_000) + b"\r\n\x1a\r" * 100
-    h.transmit_array(433e6, 2e6, data)
+    h.transmit_array(433e6, 8e6, data)
     a, b = (np.frombuffer(x, np.int8).astype(int) for x in (data, got.read_bytes()))
     assert len(a) == len(b) and np.abs(a - b).max() <= 1
     assert np.count_nonzero(a != b) == h.last_transfer_stats["samples_adjusted"]
@@ -84,9 +84,36 @@ def test_split_line_ends_on_windows(stub_device, tmp_path, monkeypatch):
     got = tmp_path / "got"
     h = stub_device(transfer=dict(sink=str(got), help_text="Usage: [-B]\n"))
     h.set_mode("tx")
-    h.transmit_array(433e6, 2e6, b"\0" * (_txfeed._PIECE - 1) + b"\r\n\0")
+    h.transmit_array(433e6, 8e6, b"\0" * (_txfeed._PIECE - 1) + b"\r\n\0")
     assert got.read_bytes()[_txfeed._PIECE - 1:] == b"\r\x0b\0"
     assert h.last_transfer_stats["samples_adjusted"] == 1
+
+
+def test_workaround_can_be_switched_off(stub_device, tmp_path, monkeypatch):
+    monkeypatch.setattr(_txfeed, "TEXT_MODE", True)
+    got = tmp_path / "got"
+    h = stub_device(transfer=dict(sink=str(got), help_text="Usage: [-B]\n"))
+    assert h.tx_text_workaround is True and HackRF(tx_text_workaround=False
+                                                   ).tx_text_workaround is False
+    h.tx_text_workaround = False
+    h.set_mode("tx")
+    data = b"\x01\x1a\r\n" * 5000
+    h.transmit_array(433e6, 8e6, data)
+    assert h.last_transfer_stats["samples_adjusted"] == 0
+    if os.name != "nt":         # there the stub reads as text, like the real tool
+        assert got.read_bytes() == data
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_tool_that_ends_early_is_reported(stub_device, monkeypatch, caplog, off):
+    # what an unfixed tool does without the workaround: exit status 0, no error
+    monkeypatch.setattr(_txfeed, "TEXT_MODE", True)
+    h = stub_device(transfer=dict(help_text="Usage: [-B]\n"))
+    h.tx_text_workaround = not off
+    h.set_mode("tx")
+    h.transmit_array(433e6, 8e6, _noise(4_000_000))
+    assert "ended before all samples" in caplog.text
+    assert ("tx_text_workaround=True" in caplog.text) is off
 
 
 def test_source_is_closed_when_the_tool_fails(stub_device):
@@ -173,7 +200,7 @@ def test_failure_before_the_start_sends_nothing(silent):
 def test_clipping_is_said_once(stub_device, tmp_path, caplog):
     h = stub_device(transfer=dict(sink=str(tmp_path / "g"), help_text="[-B]"))
     h.set_mode("tx")
-    h.transmit_stream(433e6, 2e6, [np.full(10, 2 + 0j)] * 5, duration=1)
+    h.transmit_stream(433e6, 8e6, [np.full(10, 2 + 0j)] * 5, duration=1)
     assert caplog.text.count("clipped") == 1
     assert (tmp_path / "g").read_bytes() == b"\x7f\x00" * 50
 
@@ -194,7 +221,7 @@ def test_busy_board_is_tried_again_with_the_same_samples(stub_device, tmp_path):
     h.busy_backoff = 0.01
     h.set_mode("tx")
     data = _noise(50_000).replace(b"\x1a", b"\x1b").replace(b"\r\n", b"\r\r")
-    h.transmit_stream(433e6, 2e6, iter([data]), duration=1)
+    h.transmit_stream(433e6, 8e6, iter([data]), duration=1)
     assert got.read_bytes() == data
 
 
@@ -225,6 +252,32 @@ def test_all_of_it_is_sent(air, n):
     assert h.last_transfer_stats["overruns"] == 0
 
 
+@real
+@pytest.mark.parametrize("rate", [2e6, 3.9e6, 4e6, 8e6])
+@pytest.mark.parametrize("n", [5000, 8 * BLOCK // 2, 1_000_000])
+def test_all_of_it_is_sent_by_development_builds(air, monkeypatch, rate, n):
+    # found on a real board with git-b1dbb47: the end was cut below 4 Msps
+    monkeypatch.setenv("FAKE_FLUSH_MS", "100")
+    h, data = _tx(), _noise(n)
+    h.transmit_array(433e6, rate, data)
+    assert air.read_bytes()[:2 * n] == data
+    assert h.last_transfer_stats["totals"]["m0_bytes"] >= 2 * n
+
+
+@real
+@pytest.mark.parametrize("k, warns", [
+    ({}, True), (dict(num_samples=900_000), True), (dict(max_duration=9), True),
+    (dict(max_duration=0.2), False), (dict(repeat=True, max_duration=0.5), False)])
+@pytest.mark.parametrize("flush", ["100", None])
+def test_file_whose_end_was_not_sent(air, tmp_path, monkeypatch, caplog, k, warns, flush):
+    if flush:
+        monkeypatch.setenv("FAKE_FLUSH_MS", flush)
+    p = tmp_path / "x.iq"
+    p.write_bytes(_noise(1_000_000))
+    _tx().transmit(433e6, 2e6, str(p), **k)
+    assert ("NOT transmitted" in caplog.text) is (warns and flush is not None)
+
+
 @pytest.mark.skipif(not OLD, reason="HACKRFPY_REAL_TOOL_OLD not set")
 @pytest.mark.parametrize("n", [1, BLOCK // 2, 2 * BLOCK - 77])
 def test_all_of_it_is_sent_by_old_tools(air, n):
@@ -245,7 +298,8 @@ def test_repeat_is_seamless_and_ends(air):
     assert 0.8 < time.monotonic() - t0 < 2.5
     n = int(2 * SLOW)
     sent = air.read_bytes()
-    assert sent[:n] == (data * (n // len(data) + 1))[:n] and len(sent) <= n + 2
+    assert sent[:n] == (data * (n // len(data) + 1))[:n]
+    assert set(sent[n:]) <= {0} and len(sent) <= n + 3 * BLOCK + 2
 
 
 @real
@@ -296,7 +350,7 @@ def test_source_that_stops_coming(air):
         time.sleep(60)
     h = _tx()
     t0 = time.monotonic()
-    with pytest.raises(HackRFDeviceError, match="no samples arrived for a second"):
+    with pytest.raises(HackRFDeviceError, match="no samples arrived"):
         h.transmit_stream(433e6, RATE, source(), duration=20, buffer_secs=0.1)
     assert time.monotonic() - t0 < 6
 
@@ -342,7 +396,8 @@ def test_cli_pipe(tmp_path, air):
     assert hrf("mode", "tx").returncode == 0
     r = hrf("tx", "-", "-f", "433M", "-s", "8M", input=data)
     assert r.returncode != 0 and b"duration" in r.stderr and not air.exists()
-    r = hrf("tx", "-", "-f", "433M", "-s", "8M", "-d", "1", input=data)
+    r = hrf("tx", "-", "-f", "433M", "-s", "8M", "-d", "1", "--no-text-workaround",
+            input=data)
     assert r.returncode == 0, r.stderr
     assert air.read_bytes()[:len(data)] == data
 
@@ -374,6 +429,6 @@ def test_encode_matches(stub_device, tmp_path):
     h = stub_device(transfer=dict(sink=str(got), help_text="[-B]"))
     h.set_mode("tx")
     iq = 0.7 * np.exp(1j * np.arange(5000) / 9)
-    h.transmit_array(433e6, 2e6, iq, txvga=0)
+    h.transmit_array(433e6, 8e6, iq, txvga=0)
     want = encode_iq(iq)
     assert got.read_bytes() == (text_mode_safe(want)[0] if os.name == "nt" else want)
