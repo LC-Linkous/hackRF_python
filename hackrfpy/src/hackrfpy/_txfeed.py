@@ -23,7 +23,7 @@
 #     - Without samples it hangs: with -B its statistics wait for the same USB
 #       thread as the samples do, so it never notices. Without -B it gives up
 #       after a second, and hangs then. -> notice here, close the pipe, raise.
-#     - Development builds since May 2026 (libhackrf fe060fd) stop 100 ms after
+#     - The project's automatic builds since May 2026 (fe060fd) stop 100 ms after
 #       reading the end, with up to three blocks unsent, which take longer than
 #       that below 4 Msps. -> zeros to drop.
 #     - Before 2022 it drops the block in which the data ends, and what it still

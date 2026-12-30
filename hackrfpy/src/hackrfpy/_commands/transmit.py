@@ -150,7 +150,7 @@ class TransmitMixin(HostOps):
         return n
 
     def _check_sent(self, text: str, whole: int, sample_rate: float) -> None:
-        # Development builds of hackrf-tools since May 2026 end too early: see
+        # The automatic builds of hackrf-tools since May 2026 end too early: see
         # _txfeed.py, which can add zeros for them to drop. A file can't.
         stats = parse_transfer_stats(text)
         self.last_transfer_stats = stats
@@ -161,9 +161,9 @@ class TransmitMixin(HostOps):
             self.warn(
                 f"the last {lost / 2 / sample_rate:.2f} s of {whole / sample_rate:.2f} s "
                 f"were NOT transmitted: this hackrf_transfer stops too early below "
-                f"4 Msps. Use a release of hackrf-tools instead of a development "
-                f"build, or transmit_array(), or put 0.4 s of zeros at the end of "
-                f"the file.")
+                f"4 Msps, as the project's automatic builds since May 2026 do. "
+                f"Use transmit_array(), or a sample rate of 4 Msps or more, or put "
+                f"0.4 s of zeros at the end of the file.")
 
     def transmit_array(self, freq: float, sample_rate: float, iq: Any, *,
                        txvga: int = 20, amp: bool = False, bias_tee: bool = False,

@@ -77,8 +77,8 @@ library. Upgrade if you transmit: several time limits did not hold.
 - `hrf sweep -o -` writes to stdout, like `hrf rx -o -`.
 
 ### Fixed: transmitting, found on a real board
-- The end of a transmission below 4 Msps was cut off by development builds of
-  hackrf-tools since May 2026. `transmit_array()` and `transmit_stream()` send
+- The end of a transmission below 4 Msps was cut off by the automatic
+  builds of hackrf-tools since May 2026, the Windows download among them. `transmit_array()` and `transmit_stream()` send
   zeros after it, `transmit()` warns and says how much is missing.
 - `transmit_stream()` did not notice that its source had stopped, and stayed on
   the air until `duration`. It ends after 1.5 seconds without samples.
