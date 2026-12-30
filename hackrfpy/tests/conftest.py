@@ -12,7 +12,6 @@
 ##--------------------------------------------------------------------\
 
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -23,10 +22,10 @@ FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 
 
 def _hackrf_present():
-    if shutil.which("hackrf_info") is None:
-        return False
     try:
-        out = subprocess.run(["hackrf_info"], capture_output=True, text=True,
+        # as the library finds it: HACKRFPY_TOOLS_DIR counts, not just PATH
+        from hackrfpy import HackRF
+        out = subprocess.run([HackRF().resolve("info")], capture_output=True, text=True,
                              timeout=5).stdout
     except Exception:
         return False
@@ -81,6 +80,8 @@ WRITE_SAMPLES = {write_samples!r}
 FLOW_THEN_STDERR = {flow_then_stderr!r}
 HONOR_N = {honor_n!r}
 CRT_TEXT = {crt_text!r}
+PID_FILE = {pid_file!r}
+SINK = {sink!r}
 
 if ARGV_LOG:
     with open(ARGV_LOG, "a") as fh:
@@ -124,6 +125,17 @@ if HONOR_N and "-r" in sys.argv:
         sys.stderr.write("Transfer statistics:\\n%d bytes transferred by M0\\n"
                          "%d bytes transferred by M4\\n0 overruns, longest 0 bytes\\n"
                          % (2 * _n, 2 * _n))
+    sys.exit(0)
+
+if SINK and sys.argv[sys.argv.index("-t") + 1] == "-":
+    # hackrf_transfer -t - : what arrives, as the C runtime delivers it. The
+    # real tool leaves stdin in text mode on Windows; Python made it binary.
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(sys.stdin.fileno(), os.O_TEXT)
+    with open(SINK, "wb") as fh:
+        for _b in iter(lambda: os.read(sys.stdin.fileno(), 65536), b""):
+            fh.write(_b)
     sys.exit(0)
 
 if WRITE_SAMPLES is not None:
@@ -215,6 +227,10 @@ for line in STDERR_LINES:
     sys.stderr.write(line + "\\n")
 sys.stderr.flush()
 
+if PID_FILE:              # the handlers above are in place by now
+    with open(PID_FILE, "w") as fh:
+        fh.write("%d\\n" % os.getpid())
+
 if STDERR_FLOOD:
     sys.stderr.buffer.write(b"\\x00" * STDERR_FLOOD)
     sys.stderr.flush()
@@ -264,7 +280,8 @@ def _write_stub(tools_dir, name, *, stdout_lines=(), stderr_lines=(),
                 ignore_interrupt=False, busy_fails=0, stdout_flood=0,
                 emit_chunk_sizes=None, help_text=None, reject_b=False,
                 argv_log=None, write_samples=None, flow_then_stderr=None,
-                honor_n=False, crt_text=False):
+                honor_n=False, crt_text=False,
+                pid_file=None, sink=None):
     py_path = os.path.join(tools_dir, name + ".py")
     body = _STUB_TEMPLATE.format(
         marker=marker, stdout_lines=list(stdout_lines),
@@ -276,7 +293,8 @@ def _write_stub(tools_dir, name, *, stdout_lines=(), stderr_lines=(),
         ignore_interrupt=ignore_interrupt, busy_fails=busy_fails,
         stdout_flood=stdout_flood, help_text=help_text, reject_b=reject_b,
         argv_log=argv_log, write_samples=write_samples,
-        flow_then_stderr=flow_then_stderr, honor_n=honor_n, crt_text=crt_text)
+        flow_then_stderr=flow_then_stderr, honor_n=honor_n, crt_text=crt_text,
+        pid_file=pid_file, sink=sink)
     with open(py_path, "w") as f:
         f.write(body)
 

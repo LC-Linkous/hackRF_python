@@ -80,3 +80,9 @@ def test_relative_power_accepts_iq_block():
     iq = np.full(100, 0.5 + 0j, dtype=np.complex64)   # -6.02 dBFS
     r = h.relative_power_db(iq, lna=0, vga=0, amp=False)
     assert abs(r - (-6.0206)) < 1e-3
+
+
+def test_amplifier_is_11_db():
+    # not 14: that is the chip's output power in dBm (HackRF docs, "Setting Gain")
+    h = HackRF()
+    assert h.gain_db(16, 20, True) - h.gain_db(16, 20, False) == 11

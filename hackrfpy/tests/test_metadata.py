@@ -54,7 +54,8 @@ def test_sigmf_extra_merges(tmp_path):
 
 
 # ---- presets ---------------------------------------------------------------
-def test_builtin_presets_present():
+def test_builtin_presets_present(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))     # not the developer's own
     pre = P.load_presets()
     assert "ads-b" in pre
     assert pre["ads-b"]["center"] == 1_090_000_000

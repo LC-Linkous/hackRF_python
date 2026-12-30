@@ -30,6 +30,7 @@
 import argparse
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -69,9 +70,13 @@ def main():
     print(f"[*] {args.count} x {args.segment_secs}s gapless segments "
           f"@ {freq/1e6:g} MHz, {rate/1e6:g} Msps -> {args.out_dir}/")
     written = []
+    started = None
     with h.open_receiver(freq, rate, lna=args.lna, vga=args.vga) as rx:
         for i in range(args.count):
             iq = rx.read(n_per)
+            if started is None:          # when the first sample arrived, about
+                started = (datetime.now(timezone.utc)
+                           - timedelta(seconds=len(iq) / rate))
             if len(iq) < n_per:
                 print(f"[!] stream ended early on segment {i}", file=sys.stderr)
                 if not len(iq):
@@ -80,7 +85,9 @@ def main():
             with open(path, "wb") as f:
                 f.write(encode_iq(iq))
             write_sigmf_meta(path, freq, rate, lna=rx.lna, vga=rx.vga,
-                             amp=rx.amp, datatype="ci8")
+                             amp=rx.amp, datatype="ci8",
+                             # the segments are gapless: count samples
+                             start_time=started + timedelta(seconds=i * n_per / rate))
             db = h.power_dbfs(iq)
             print(f"    seg_{i:03d}.iq  {len(iq)} samples  {db:6.1f} dBFS")
             written.append(path)

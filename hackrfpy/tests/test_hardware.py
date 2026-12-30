@@ -238,7 +238,7 @@ def test_sweep_collect_terminates():
 
 @pytest.mark.hardware
 def test_sweep_rows_share_timestamp_per_pass():
-    # rows of one sweep pass share a timestamp (the waterfall relies on this)
+    # hackrf_sweep stamps each USB transfer; a pass over 20 MHz fits in one or two
     h = HackRF()
     rows = h.sweep_collect(SWEEP_LO, SWEEP_HI, num_sweeps=1)
     times = set(r["time"] for r in rows)
@@ -260,6 +260,10 @@ def test_sweep_to_file_writes(tmp_path):
 def test_operacake_list_runs():
     # no Opera Cake attached is fine -- it just must run without error
     h = HackRF()
+    try:
+        h.resolve("operacake")
+    except HackRFDeviceError:
+        pytest.skip("hackrf_operacake is not installed")
     out = h.operacake_list()
     text = out[0] if isinstance(out, tuple) else str(out)
     assert isinstance(text, str)
@@ -275,6 +279,7 @@ def test_monitor_frequencies_real():
     assert updates, "expected at least one monitor update"
     u = updates[0]
     assert set(u.keys()) == {100_000_000, 433_920_000}
+    assert all(v is not None for v in u.values())
 
 
 @pytest.mark.hardware

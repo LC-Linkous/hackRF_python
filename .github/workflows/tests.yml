@@ -102,13 +102,13 @@ jobs:
 
   linux-real-tool:
     # The stubs imitate hackrf_transfer; this runs the real one. It builds
-    # hackrf_transfer.c from Great Scott Gadgets' source against
+    # hackrf_transfer.c, hackrf_sweep.c and others from Great Scott Gadgets' source against
     # tests/realtool/fakelib.c (a libhackrf stand-in that streams at the
     # requested rate and counts overruns), so hackrfpy meets the tool's
     # actual shutdown order, statistics output and option handling. Two
     # releases: a current one, and 2021.03.1, which predates -B. Bump NEW_TAG
     # when a new hackrf-tools release comes out. Fails if any test skipped.
-    name: Linux, real hackrf_transfer
+    name: Linux, real hackrf-tools
     runs-on: ubuntu-latest
     env:
       NEW_TAG: v2026.01.3
@@ -122,8 +122,9 @@ jobs:
           git clone --quiet --depth 1 --branch "$NEW_TAG" https://github.com/greatscottgadgets/hackrf "$RUNNER_TEMP/hackrf-new"
           git clone --quiet --depth 1 --branch "$OLD_TAG" https://github.com/greatscottgadgets/hackrf "$RUNNER_TEMP/hackrf-old"
 
-      - name: Build hackrf_transfer against the fake libhackrf
+      - name: Build the tools against the fake libhackrf
         run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libfftw3-dev
           sh tests/realtool/build.sh "$RUNNER_TEMP/hackrf-new" "$RUNNER_TEMP/rt/new"
           sh tests/realtool/build.sh "$RUNNER_TEMP/hackrf-old" "$RUNNER_TEMP/rt/old"
 

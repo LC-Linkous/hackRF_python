@@ -21,16 +21,20 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Generator
+from typing import TYPE_CHECKING, Any, Callable, Generator, Sequence
 
 import numpy as np
 
 from .. import constants as C
 from .._host import HostOps
-from ..exceptions import HackRFDeviceError, HackRFError, HackRFValueError
+from ..exceptions import (
+    HackRFDeviceError, HackRFEnvironmentError, HackRFError, HackRFValueError)
 from ..sigmf import file_sha256, write_sigmf_meta
 from ..transfer_stats import longest_overrun
+from ..wav import (HEADER_BYTES, MAX_DATA_BYTES, NATIVE_MAX_BYTES, check_wav_size,
+                   is_wav_name, raw_to_wav, wav_info)
 from .._newlines import NewlineRepair, repaired
 
 if TYPE_CHECKING:
@@ -50,13 +54,20 @@ class CaptureMixin(HostOps):
                 print_cmd: bool = False, buffer_stats: bool = False,
                 strict: bool = False,
                 sigmf_extra: dict[str, Any] | None = None,
-                sigmf_sha256: bool | None = None) -> Any:
+                sigmf_sha256: bool | None = None,
+                ppm: float = 0.0, ppm_native: bool = False,
+                explicit_tuning: tuple[float, float, str] | None = None,
+                trigger: bool = False,
+                trigger_timeout: float | None = C.TRIGGER_TIMEOUT,
+                on_armed: Callable[[], Any] | None = None,
+                wav_native: bool = False) -> Any:
         """Receive IQ at freq/sample_rate into a file (with SigMF sidecar).
 
         Bound with num_samples or duration, or neither for an open-ended handle
         (call .stop() on the returned process handle). segment_secs rolls output
         across numbered files (whole files, short re-open gap between them; use
-        open_receiver for gapless). to_stdout=True streams decoded blocks
+        open_receiver for gapless) until num_samples or duration is reached in
+        total, or for ever without either. to_stdout=True streams decoded blocks
         instead of writing a file.
 
         A num_samples capture is checked against the size of the file it wrote;
@@ -74,6 +85,30 @@ class CaptureMixin(HostOps):
         sigmf_sha256: hash the data file into the sidecar. Default: yes, except
             for segmented captures, where it would widen the gap between files.
 
+        ppm: error of the board's crystal in parts per million (see ppm_error());
+            frequency and sample rate are corrected for it. ppm_native=True has
+            hackrf_transfer do it (-C, whole numbers only) for a command line
+            like that of an older setup; the result is the same.
+        explicit_tuning: (if_hz, lo_hz, "bypass" | "low" | "high"), to choose the
+            mixer frequencies and filter yourself (-i -o -m). Must add up to freq.
+        trigger: start on a pulse at the board's trigger input (-H) and return
+            when done. Raises HackRFDeviceError if none comes within
+            trigger_timeout seconds; None waits for ever. on_armed() is called,
+            up to a second late, once the board is waiting. Needs
+            num_samples or duration, counted from the trigger; not for streams
+            or segment_secs.
+
+        out="name.wav" writes an 8-bit stereo WAV file, for SDR# and others (see
+            iq_to_wav). The recording is made first and then converted, which
+            needs twice the disk space for a moment. At most 4.3 GB, and not
+            open-ended.
+        wav_native: have hackrf_transfer write the WAV file (-w), for a setup
+            that relies on its naming. It goes to the current folder as
+            HackRF_<date>_<time>Z_<kHz>kHz_IQ.wav, where the time is local
+            despite the Z, and replaces a file of that name. The name is left in
+            last_params["out"]. Not with out, segment_secs or trigger. The file
+            is only complete if the tool ends by itself or is stopped cleanly.
+
         The default gains (16/20) are conservative; constants.RECOMMENDED_LNA
         and RECOMMENDED_VGA suit a typical antenna better.
         """
@@ -86,31 +121,75 @@ class CaptureMixin(HostOps):
                 "it ends.")
         buffer_stats = buffer_stats or strict
         self.require_mode(C.MODE_RX)
+        if trigger and (to_stdout or segment_secs or (num_samples is None
+                                                      and duration is None)):
+            raise HackRFValueError(
+                "trigger needs a file capture with num_samples or duration")
+        wav = is_wav_name(out) and not to_stdout and not wav_native
+        if wav_native and (to_stdout or segment_secs or trigger
+                           or out != "capture.iq"):
+            raise HackRFValueError(
+                "wav_native lets hackrf_transfer choose the file, so it can't be "
+                "combined with out, to_stdout, segment_secs or trigger. "
+                "out='name.wav' can.")
+        if wav and num_samples is None and duration is None and not segment_secs:
+            raise HackRFValueError(
+                "an open-ended recording can't go to a .wav file: record an .iq "
+                "file and convert it with iq_to_wav()")
         freq, sample_rate, lna, vga = self.validate_rx(freq, sample_rate, lna, vga)
+        if num_samples is not None:
+            num_samples = self._check_count("num_samples", num_samples)
+        if (wav or wav_native) and (num_samples or duration):
+            secs = min(s for s in (segment_secs, duration, num_samples
+                                   and num_samples / sample_rate) if s)
+            check_wav_size(2 * secs * sample_rate,
+                           NATIVE_MAX_BYTES if wav_native else MAX_DATA_BYTES)
+        elif wav and segment_secs:
+            check_wav_size(2 * segment_secs * sample_rate)
         bw = self._auto_baseband(sample_rate, baseband_bw)
         self._record_params(freq=freq, sample_rate=sample_rate, lna=lna,
-                            vga=vga, amp=amp, baseband_bw=bw, mode="rx")
+                            vga=vga, amp=amp, bias_tee=bool(bias_tee),
+                            baseband_bw=bw, ppm=ppm, mode="rx")
         self.print_message(f"[*] mode: {self.mode}")
 
         # -B only if the tool knows it: an unknown option is not a clean
         # failure there (see _stats_supported). A dry run executes nothing, the
         # probe included, so it shows the flag as asked for.
         use_b = buffer_stats and (print_cmd or self._stats_supported())
+        f_hw, sr_hw, extra = self._tuning(
+            freq, sample_rate, ppm=ppm, ppm_native=ppm_native,
+            explicit_tuning=explicit_tuning, print_cmd=print_cmd)
         self._reset_transfer()
 
         # segmented capture is its own lifecycle path
         if segment_secs:
+            limits = [n for n in (num_samples, None if duration is None else
+                                  int(duration * sample_rate)) if n is not None]
             return self._capture_segmented(
                 freq, sample_rate, out, segment_secs, lna, vga, amp,
                 bias_tee, bw, sigmf, print_cmd, use_b, strict,
-                sigmf_extra, bool(sigmf_sha256))
+                sigmf_extra, bool(sigmf_sha256),
+                min(limits) if limits else None, (f_hw, sr_hw, extra))
 
-        target = "-" if to_stdout else out
-        argv = self._rx_argv(freq, sample_rate, target, lna, vga, amp,
-                             bias_tee, bw, num_samples, use_b)
+        # a stream has no timed mode, and the wait for a trigger doesn't count,
+        # so a duration becomes a sample count
+        if (to_stdout or trigger) and duration is not None:
+            n = self._check_count("duration * sample_rate", duration * sample_rate)
+            num_samples = n if num_samples is None else min(n, num_samples)
+            duration = None
+
+        target = "-" if to_stdout else self._raw_name(out) if wav else out
+        argv = self._rx_argv(f_hw, sr_hw, target, lna, vga, amp,
+                             bias_tee, bw, num_samples, use_b, extra)
+        if wav_native:
+            argv[1:3] = ["-w"]
 
         def on_stderr(text: str) -> None:
+            nonlocal target
             self._record_transfer_stats(text, expected=use_b)
+            named = re.search(r"Receive wav file: (.+\.wav)", text)
+            if wav_native and named and self.last_params is not None:
+                target = self.last_params["out"] = named.group(1)
 
         if to_stdout:
             if print_cmd:
@@ -146,12 +225,24 @@ class CaptureMixin(HostOps):
         if not print_cmd:
             est = self.estimate_capture(sample_rate, num_samples, duration,
                                         os.path.dirname(out) or ".")
+            if wav:
+                self._check_twice(est, out)
             self.print_message(
                 f"[*] ~{(est['total_bytes'] or 0)/1e6:.1f} MB, "
                 f"{est['bytes_per_sec']/1e6:.1f} MB/s")
 
         started = datetime.now(timezone.utc)
-        if duration is not None:
+        if trigger:
+            assert num_samples is not None                  # checked above
+            try:
+                res = self._run_triggered(
+                    argv, num_samples / sample_rate, timeout=trigger_timeout,
+                    on_armed=on_armed, on_stderr=on_stderr, print_cmd=print_cmd)
+            except HackRFDeviceError:
+                if os.path.exists(target) and not os.path.getsize(target):
+                    os.remove(target)                  # nothing came: no recording
+                raise
+        elif duration is not None:
             res = self._run(argv, mode="timed", duration=duration,
                             print_cmd=print_cmd, on_stderr=on_stderr)
         elif num_samples is not None:
@@ -170,12 +261,26 @@ class CaptureMixin(HostOps):
                                         and duration is None) else None
             launched = self._launch_time() or started   # before hackrf_info
             self._finish_file(
-                out, freq, sample_rate, lna, vga, amp, bw, use_b=use_b,
+                target, freq, sample_rate, lna, vga, amp, bw, use_b=use_b,
+                wav=out if wav else target if wav_native else None,
                 strict=strict, samples_requested=want,
                 started=launched, sigmf=sigmf,
                 sha256=sigmf_sha256 is not False, extra=sigmf_extra,
                 board=self._board_facts() if sigmf else {})
         return res
+
+    @staticmethod
+    def _raw_name(wav: str) -> str:
+        # where the samples of a .wav go until it can be written
+        return wav + ".tmp.iq"
+
+    @staticmethod
+    def _check_twice(est: dict[str, Any], out: str) -> None:
+        need = 2 * (est["total_bytes"] or 0)
+        if need > est["free_bytes"] * C.DEFAULT_DISK_HEADROOM:
+            raise HackRFEnvironmentError(
+                f"making {out} needs ~{need / 1e9:.2f} GB for a moment but only "
+                f"{est['free_bytes'] / 1e9:.2f} GB is free. An .iq file needs half.")
 
     # ---- aliases ----
     def rx(self, *a: Any, **k: Any) -> Any:
@@ -245,6 +350,7 @@ class CaptureMixin(HostOps):
         # common case is unchanged.
         if num_samples is None or num_samples <= 0:
             raise HackRFValueError("capture_array needs a positive num_samples")
+        num_samples = self._check_count("num_samples", num_samples)
         k.pop("to_stdout", None)
         k.pop("out", None)
         gen = self.capture(freq, sample_rate, to_stdout=True,
@@ -274,10 +380,14 @@ class CaptureMixin(HostOps):
         return iq
 
     def open_receiver(self, freq: float, sample_rate: float, *, lna: int = 16,
-                      vga: int = 20, amp: bool = False,
+                      vga: int = 20, amp: bool = False, bias_tee: bool = False,
                       baseband_bw: float | None = None,
                       read_samples: int = 131072,
-                      buffer_stats: bool = False) -> PersistentReceiver:
+                      settle_secs: float | None = None,
+                      buffer_stats: bool = False,
+                      ppm: float = 0.0, ppm_native: bool = False,
+                      explicit_tuning: tuple[float, float, str] | None = None
+                      ) -> PersistentReceiver:
         """Open a long-lived receive stream; returns a PersistentReceiver.
 
         One hackrf_transfer process serves many .read(n) calls: consecutive
@@ -288,6 +398,18 @@ class CaptureMixin(HostOps):
         receiver.transfer_stats after close(). Pausing too long between reads
         is itself a cause of overruns: the samples after the pause are then not
         contiguous with those before it.
+
+        The board starts with the first read. settle_secs=0.5 starts it when the
+        `with` block opens (or by receiver.start()) and drops the first half
+        second, e.g. for an antenna amplifier that has to warm up; 0 only starts
+        it early. This makes opening the receiver take that much longer.
+
+        bias_tee=True puts DC on the antenna connector (3.0 to 3.3 V, 50 mA at
+        most) to power an active antenna or a small amplifier, from the
+        start of receiving until the receiver is closed. Only use it with
+        equipment made for it: some antennas are a short circuit for DC.
+
+        ppm, ppm_native and explicit_tuning: see capture().
         """
         # Open a PERSISTENT fixed-frequency receiver: one long-lived
         # hackrf_transfer you drain in segments over time, so you don't pay the
@@ -304,9 +426,13 @@ class CaptureMixin(HostOps):
         # and registered on the atexit backstop.
         from .._receiver import PersistentReceiver
         return PersistentReceiver(self, freq, sample_rate, lna=lna, vga=vga,
-                                  amp=amp, baseband_bw=baseband_bw,
+                                  amp=amp, bias_tee=bias_tee,
+                                  baseband_bw=baseband_bw,
                                   read_samples=read_samples,
-                                  buffer_stats=buffer_stats)
+                                  settle_secs=settle_secs,
+                                  buffer_stats=buffer_stats, ppm=ppm,
+                                  ppm_native=ppm_native,
+                                  explicit_tuning=explicit_tuning)
 
     def capture_stream(self, freq: float, sample_rate: float,
                        **k: Any) -> StreamCtx:
@@ -368,14 +494,16 @@ class CaptureMixin(HostOps):
     def _rx_argv(self, freq: float, sample_rate: float, target: str, lna: int,
                  vga: int, amp: bool, bias_tee: bool, bw: float,
                  num_samples: int | None,
-                 buffer_stats: bool = False) -> list[Any]:
+                 buffer_stats: bool = False,
+                 force: Sequence[str] = ()) -> list[Any]:
         argv = ["transfer", "-r", target,
                 "-f", int(freq), "-s", int(sample_rate),
                 "-l", lna, "-g", vga,
                 "-a", 1 if amp else 0,
-                "-b", int(bw)]
-        if bias_tee:
-            argv += ["-p", 1]
+                "-b", int(bw),
+                # always explicit: 2026.01 firmware remembers "on" from an
+                # earlier run and applies it again if nothing is sent
+                "-p", 1 if bias_tee else 0, *force]
         if num_samples is not None:
             argv += ["-n", int(num_samples)]
         if buffer_stats:
@@ -411,8 +539,9 @@ class CaptureMixin(HostOps):
                      use_b: bool, strict: bool, samples_requested: int | None,
                      started: datetime, sigmf: bool, sha256: bool,
                      extra: dict[str, Any] | None,
-                     board: dict[str, Any]) -> None:
-        # After a file capture: length check, sidecar, then strict. The sidecar
+                     board: dict[str, Any], wav: str | None = None) -> None:
+        # After a file capture: length check, sidecar, then strict. wav: what
+        # to make of `path`, or `path` itself if it is a WAV file already. The sidecar
         # comes before any raise so a rejected capture still says why.
         #
         # Only regular files have a meaningful size ("-", /dev/null, NUL don't);
@@ -420,9 +549,18 @@ class CaptureMixin(HostOps):
         is_file = os.path.isfile(path)
         written = None
         if is_file:
-            written = os.path.getsize(path) // C.BYTES_PER_SAMPLE
+            head = HEADER_BYTES if wav == path else 0
+            written = max(0, os.path.getsize(path) - head) // C.BYTES_PER_SAMPLE
+            if wav == path and not wav_info(path)["complete"]:
+                self.warn(f"hackrf_transfer was stopped before it finished the "
+                          f"header of {path}, so other programs may not open it. "
+                          f"wav_to_iq() gets the samples out.")
+            if wav and wav != path:
+                raw_to_wav(path, wav, sample_rate)
+                os.remove(path)
         elif path != "-" and not os.path.exists(path):
             written = 0
+        path = wav or path
         stats = self.last_transfer_stats
         if stats is not None:
             stats["samples_written"] = written
@@ -446,10 +584,17 @@ class CaptureMixin(HostOps):
                 facts["hackrf:longest_overrun_bytes"] = longest_overrun(stats)
             if samples_requested is not None:
                 facts["hackrfpy:samples_requested"] = samples_requested
+            used = self.last_params or {}
+            if used.get("ppm"):                 # core:frequency is the true one
+                facts["hackrfpy:ppm"] = used["ppm"]
+            if used.get("bias_tee"):
+                facts["hackrf:bias_tee"] = True
             if sha256 and is_file:
                 facts["hackrfpy:sha256"] = file_sha256(path)
             write_sigmf_meta(path, freq, sample_rate, lna=lna, vga=vga,
-                             amp=amp, datatype="ci8", start_time=started,
+                             amp=amp, datatype="cu8" if wav else "ci8",
+                             header_bytes=HEADER_BYTES if wav else 0,
+                             start_time=started,
                              extra={**facts, **(extra or {})})
         if strict and problems:
             raise HackRFDeviceError("capture failed strict checks: "
@@ -460,13 +605,17 @@ class CaptureMixin(HostOps):
                            bias_tee: bool, bw: float, sigmf: bool,
                            print_cmd: bool, use_b: bool, strict: bool,
                            extra: dict[str, Any] | None,
-                           sha256: bool) -> list[str]:
+                           sha256: bool, left: int | None,
+                           hw: tuple[int, int, list[str]]) -> list[str]:
         # Rolling files out_000.iq, out_001.iq, ... each `segment_secs` long.
         # Each segment is a bounded blocking capture, so files are whole.
+        # left: samples still to record over all files; None = until stopped.
         base, ext = os.path.splitext(out)
         ext = ext or ".iq"
-        n_per = int(sample_rate * segment_secs)
+        n_per = self._check_count("segment_secs * sample_rate",
+                                  sample_rate * segment_secs)
         idx = 0
+        wav = is_wav_name(out)
 
         def on_stderr(text: str) -> None:
             self._record_transfer_stats(text, expected=use_b)
@@ -480,17 +629,21 @@ class CaptureMixin(HostOps):
         self.print_message("[!] note: segments are not gapless "
                            "(short re-open gap between files)")
         try:
-            while True:
+            while left is None or left > 0:
+                n = n_per if left is None else min(n_per, left)
                 # Disk guard PER SEGMENT: this is the run-indefinitely mode,
                 # so check before each file rather than once up front. Raises
                 # HackRFEnvironmentError when the next segment wouldn't fit
                 # within the headroom, instead of filling the disk.
                 if not print_cmd:
-                    self.estimate_capture(sample_rate, num_samples=n_per,
-                                          path=os.path.dirname(out) or ".")
+                    est = self.estimate_capture(sample_rate, num_samples=n,
+                                                path=os.path.dirname(out) or ".")
+                    if wav:
+                        self._check_twice(est, out)
                 seg = f"{base}_{idx:03d}{ext}"
-                argv = self._rx_argv(freq, sample_rate, seg, lna, vga, amp,
-                                     bias_tee, bw, n_per, use_b)
+                raw = self._raw_name(seg) if wav else seg
+                argv = self._rx_argv(hw[0], hw[1], raw, lna, vga, amp,
+                                     bias_tee, bw, n, use_b, hw[2])
                 self._reset_transfer()
                 started = datetime.now(timezone.utc)
                 self._run(argv, mode="blocking", print_cmd=print_cmd,
@@ -501,11 +654,14 @@ class CaptureMixin(HostOps):
                     if board is None:    # once: hackrf_info widens the gap
                         board = self._board_facts() if sigmf else {}
                     self._finish_file(
-                        seg, freq, sample_rate, lna, vga, amp, bw, use_b=use_b,
-                        strict=strict, samples_requested=None,
+                        raw, freq, sample_rate, lna, vga, amp, bw, use_b=use_b,
+                        wav=seg if wav else None,
+                        strict=strict, samples_requested=n,
                         started=launched, sigmf=sigmf, sha256=sha256, extra=extra, board=board)
                 results.append(seg)
                 idx += 1
+                if left is not None:
+                    left -= n
                 if print_cmd:
                     break  # one example command is enough for dry-run
         except KeyboardInterrupt:

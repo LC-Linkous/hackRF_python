@@ -7,6 +7,155 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Antenna port power for live receiving, and the fixes from an audit of the whole
+library. Upgrade if you transmit: several time limits did not hold.
+
+**Upgrade notes:**
+- `duration=` captures and transmits now raise `HackRFDeviceError` if the tool
+  fails, as `num_samples=` ones did. They used to return normally.
+- `segment_secs` now stops at `num_samples` or `duration` if you pass one.
+- `AMP_DB` is 11, not 14. `gain_db()` and `relative_power_db()` change by 3 dB
+  with the amplifier on: measure a saved `offset_db` again if it was made so.
+- The baseband filter is rounded down, not to the nearest: at some sample rates
+  recordings are filtered more narrowly, e.g. 10 MHz instead of 12 at 15 Msps.
+- `num_samples` and `num_sweeps` below 1 are refused.
+- `capture(out="name.wav")` writes a WAV file. It used to write plain int8 I/Q
+  under that name; `load_iq()` still reads such files.
+- `transmit()` refuses WAV files.
+- `PersistentReceiver.callback(max_samples=)` counts from that call on.
+
+### Added
+- `bias_tee` on `open_receiver()` / `PersistentReceiver`, `sweep()`,
+  `sweep_passes()`, `monitor_frequencies()` and `sweep_to_file()` (and through
+  `sweep()` on `sweep_collect()` and `sweep_stream()`), and `--bias-tee` on
+  `hrf sweep` and `hrf monitor`. It powers the antenna connector, as
+  `capture()` and `transmit()` could already. Off by default.
+- `last_params["bias_tee"]`, for every receive, sweep and transmit call.
+- A warning when a tool is killed with antenna power on, because the power can
+  then stay on.
+- `monitor_frequencies(split_ranges=True)` and `hrf monitor --split-ranges` skip
+  what lies between the frequencies, and `sweep(extra_ranges=)` takes several
+  bands in one run. Off by default. `examples/sweep_ranges_compare.py` compares
+  speed and readings.
+- `open_receiver(settle_secs=)` and `receiver.start()` start receiving before the
+  first read, and can drop the first moments, e.g. while an antenna amplifier
+  warms up. Off by default.
+- `hackrf_biast`: `bias_tee_reset()`, `bias_tee_power()` and `bias_tee_rules()`,
+  and `hrf biast`. Rules that can leave the port powered need `confirm=True`.
+- Hardware trigger: `trigger=True` with `trigger_timeout` and `on_armed` on
+  `capture()`, `transmit()` and `transmit_cw()`, and `--trigger`.
+- Crystal correction: `ppm=` on receive and transmit, in hackrfpy or, with
+  `ppm_native=True`, by `hackrf_transfer -C`; `ppm_error()`; `--ppm`.
+- `explicit_tuning=` (`hackrf_transfer -i -o -m`).
+- `sweep()` and `sweep_to_file()`: `fft_plan`, `wisdom_file`, `pass_timestamps`.
+- `clkin_detected()`, `set_clkout()`, and `set_p1()` / `set_p2()` for HackRF Pro.
+- `spiflash_status()`, `spiflash_clear_status()`, `address=` for reading and
+  writing, `reset=` and `skip_compatibility_check=` for writing.
+- `--json` for `hrf info`, `hrf detect` and `hrf doctor`; `preflight(show=False)`.
+- `detect()` has each board's hardware revision, Opera Cakes and self-test
+  failures; sidecars note `ppm` and antenna power.
+- Examples `triggered_capture.py`, `crystal_correction.py` and
+  `antenna_power_off.py`.
+- `transmit_array()` and `transmit_stream()` transmit from memory, and from a
+  generator while it runs, through `hackrf_transfer -t -`; `hrf tx -` does so
+  with what is piped in. They need TX mode and an end, report gaps, and work
+  around the tool's handling of its input, above all on Windows.
+  `examples/transmit_generated.py`.
+- WAV recordings for SDR# and others: `capture(out="name.wav")`, the tool's own
+  `-w` with `wav_native=True`, `iq_to_wav()`, `wav_to_iq()`, `wav_info()`,
+  `hrf wav`. `load_iq()` reads them. The README describes how `-w` and `-t -`
+  behave by themselves.
+- `write_sigmf_meta(header_bytes=)`.
+- User presets may write frequencies as "433.92M".
+- `hrf sweep -o -` writes to stdout, like `hrf rx -o -`.
+
+### Fixed: antenna power
+- Every command now sends `-p 0` or `-p 1`. Nothing was sent when off, and 2026.01
+  firmware remembers an earlier "on" and applies it to later runs.
+- Power could stay on after a stream was closed: if the program had paused
+  before closing, the teardown killed the tool before it told the board to go
+  idle. Streams with power on now keep reading until the tool has exited.
+- Linux: when Python was killed outright, the tool died of the broken pipe
+  before it could close the board. It now gets to do so.
+
+### Fixed: transmitting
+- `max_duration` was ignored unless `repeat=True` was the only other bound. It
+  is now a ceiling on every transmit, and `hrf tx --max-duration` with it.
+- The OS dead-man covered only open-ended transmits. Bounded ones kept their
+  time limit in Python, so killing Python left them transmitting.
+- Any exception but Ctrl-C while waiting (a `sys.exit()` in a signal handler, a
+  `duration` that is not a number) left the transmitter running.
+- A tool that ignored both stop signals was waited for without end; it is now
+  killed.
+- An open-ended transmit whose handle was not kept dropped off the exit backstop.
+- `hrf tx --cw` refuses `-R` and `-n`, which it ignored.
+
+### Fixed: lost or wrong data
+- A USB error in the middle of a run was taken for "device busy" and the command
+  run again: a recording was overwritten, a transmission repeated. Only a failure
+  to open the board is retried now.
+- `segment_secs` with `strict=True` did not notice short files.
+- `duration` was ignored by `capture(to_stdout=True)`, `capture_stream()` and
+  `capture_callback()`.
+- Linux: an open-ended capture ended with the thread that started it, and could
+  not start at all where Python is process 1 (containers).
+- `sweep_passes()` shifted bins and could report a false gap on wide, fine
+  sweeps: it added up a bin width that `hackrf_sweep` rounds.
+- `PersistentReceiver.blocks()` lost what `read()` had left over if the stream
+  then ended; `is_alive()` stayed True after the tool had exited.
+- `parse_freq()` came out 1 Hz low for some values, e.g. "4.1G".
+- `hrf rx --preset` overrode an explicit `-s`.
+- `examples/scan_then_capture.py` could tune outside the band it swept.
+
+### Fixed: SigMF
+- Sidecars name the data file in `core:dataset`, without which SigMF readers
+  can't open an `.iq` file, and write times with `Z` as the standard requires.
+- `fm_98.1MHz` and `fm_98.5MHz` shared one sidecar. Names without a real
+  extension now keep all of their name; old sidecars are still found.
+- A value that is not JSON in `sigmf_extra` left half a sidecar.
+
+### Fixed: other
+- `parse_info()` kept only the last of several Opera Cakes, and scattered the
+  report of a failed self-test over odd keys.
+- The amplifier's gain was given as 14 dB, a mix-up with its output power in dBm
+  that the HackRF documentation has since corrected.
+- The baseband filter could be wider than libhackrf's own choice, or than what
+  was asked for. A changed explicit value is now always reported.
+- Windows: Ctrl-C had no effect until a blocking or timed call was over.
+- Windows: stopping failed in programs without a console.
+- A second Ctrl-C while a stream closed could leave the tool holding the board.
+- A script that ended with a `buffer_stats` stream open hung on Python 3.11.
+- `allow_out_of_spec` / `--force` had no effect on `hackrf_transfer` since
+  hackrf-tools 2022.09, which has limits of its own. `-F` is now passed on.
+- `detect()`, `preflight()` and `from_device()` say so when a board is there but
+  can't be opened; the last two reported no problem. `from_device(serial=)`
+  checks that this board is attached.
+- `features()` went by the firmware's version for options of the tools.
+- `monitor_frequencies()` refused frequencies near the ends of the range.
+- `num_sweeps=0` never ended. NaN, infinity and numpy numbers are handled.
+- `hrf`: errors instead of tracebacks for a bad frequency, an unwritable path
+  and a mistake in presets.toml; `hrf sweep | head` ends quietly; a damaged
+  mode file means `rx`; `--print-cmd` quotes names with spaces.
+- `backstop_rx=False` captures ended a second after Python on Linux and macOS.
+- `sweep_to_file()` did not update `last_params`.
+- `tools/hackrfpy_diagnostics.py` left user names with accents in the report.
+- README: rows of a sweep must not be grouped by timestamp.
+
+### Tests
+- The real `hackrf_sweep`, `hackrf_biast`, `hackrf_clock` and `hackrf_spiflash`
+  are tested too, against a fake board that also sweeps, transmits and waits for
+  a trigger.
+- Mutation testing found 100 deliberate breakages that no test noticed, mostly
+  options lost on the way to the tool. `tests/test_forwarding.py` covers them.
+- `test_transmit_cw_requires_tx_mode` would have transmitted if the TX gate had
+  ever broken. Hardware tests find the board through `HACKRFPY_TOOLS_DIR` too;
+  they used to skip.
+
+### Known limits
+- On Windows with hackrf-tools older than 2026.01.1, stopping early kills the
+  tool, so antenna power can stay on. Those versions do not handle Ctrl-Break.
+  See "Antenna port power" in the README.
+
 ## [1.3.1] - 2026-12-23
 
 Two stream fixes. The first can silently corrupt samples on Windows; the

@@ -22,8 +22,14 @@
 from __future__ import annotations
 
 import atexit
+from decimal import Decimal
+from fractions import Fraction
 import logging
+import math
 import os
+import queue
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -31,7 +37,8 @@ import sys
 import threading
 import time
 import weakref
-from datetime import datetime, timezone
+from concurrent.futures import Future
+from datetime import datetime, timedelta, timezone
 from types import TracebackType
 from typing import Any, Callable, Generator, Literal, Protocol
 
@@ -42,6 +49,7 @@ from .exceptions import (
     HackRFValueError, HackRFModeError, HackRFDeviceError, HackRFEnvironmentError,
 )
 from .transfer_stats import longest_overrun, parse_transfer_stats
+from .wav import is_wav, wav_info
 from ._commands.info import InfoMixin
 from ._commands.capture import CaptureMixin
 from ._commands.transmit import TransmitMixin
@@ -93,7 +101,13 @@ else:
 
 
 def _interrupt(proc: subprocess.Popen[Any]) -> None:
-    proc.send_signal(_INTERRUPT_SIGNAL)
+    try:
+        proc.send_signal(_INTERRUPT_SIGNAL)
+    except OSError:
+        # Windows: Ctrl-Break needs a console we share with the child, which a
+        # GUI or service process doesn't have. Not stopping is not an option.
+        if proc.poll() is None:
+            proc.terminate()
 
 
 # ---- live-process registry + atexit backstop (Tier B) ----------------------
@@ -117,10 +131,8 @@ def _interrupt(proc: subprocess.Popen[Any]) -> None:
 #   Windows : the child is assigned to a Job Object with KILL_ON_JOB_CLOSE.
 #             The parent's death closes its handles; the OS then terminates
 #             the whole job -- including the .bat -> python launcher tree.
-#             The job handle lives on the _Process; dropping every reference
-#             to a running protected handle therefore lets GC close the job
-#             and reap the child, which is the dead-man philosophy applied
-#             to a leaked handle.
+#             The job handle lives on the _Process, which closes it once the
+#             child has exited.
 #   macOS   : no equivalent primitive; the atexit backstop remains the only
 #             net there.
 # Scope: handle-mode spawns, gated exactly like the atexit registry below
@@ -195,10 +207,15 @@ else:
         except OSError:
             return None
         _PR_SET_PDEATHSIG = 1
+        parent = os.getpid()
 
         def _preexec() -> None:
+            # Our end of its pipes dies with us. By default the tool is killed
+            # by the first thing it then prints ("Caught signal 2"), before it
+            # has closed the board; ignored, the write just fails.
+            signal.signal(signal.SIGPIPE, signal.SIG_IGN)
             libc.prctl(_PR_SET_PDEATHSIG, signal.SIGINT, 0, 0, 0)
-            if os.getppid() == 1:        # parent died in the fork window
+            if os.getppid() != parent:   # parent died in the fork window
                 os.kill(os.getpid(), signal.SIGINT)
         return _preexec
 
@@ -206,12 +223,49 @@ else:
         return None                      # POSIX path is the preexec
 
 
+def _deadman_release(job: Any) -> None:
+    # Close a Job Object handle, once its child is gone (before that, closing
+    # it ends the child). It is a plain integer, so nothing closes it for us.
+    if job and sys.platform == "win32":  # pragma: no cover
+        import ctypes
+        from ctypes import wintypes
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(job))
+
+
+# The exit status Windows gives a program that Ctrl-Break ended because it has no
+# handler for it. hackrf-tools before 2026.01.1 has none.
+_WIN_CONTROL_C_EXIT = 0xC000013A
+
+
+def _powers_antenna(resolved: list[str]) -> bool:
+    # is `-p 1` in a resolved hackrf_transfer / hackrf_sweep command?
+    return ("-p", "1") in zip(resolved, resolved[1:])
+
+
+def _closes_on_epipe(resolved: list[str]) -> bool:
+    # If we are killed, a streaming hackrf_transfer finds its pipe broken. Python
+    # ignores SIGPIPE and restores it for children; without that the write fails
+    # instead, and the tool stops and closes the board (antenna power off).
+    # hackrf_sweep doesn't look at its writes and would run on for ever, so
+    # there SIGPIPE has to stay.
+    return os.path.basename(resolved[0]).startswith(C.TOOLS["transfer"])
+
+
+# hackrf_transfer's report while samples flow (MiB before 2022)
+_STATS_LINE = re.compile(rb"Mi?B / +[0-9.]+ sec")
+
 _BUSY_MARKERS = ("Resource busy", "(-1000)")
 
 
 def _is_busy(text: str) -> bool:
     # hackrf_open()'s "device still claimed" signature; see busy_retries.
-    return any(m in text for m in _BUSY_MARKERS)
+    #
+    # Only on the line where OPENING failed. -1000 is libhackrf's code for any
+    # USB error, so a cable fault in the middle of a run prints it too, and
+    # retrying then overwrites the recording or transmits the file again.
+    return any("hackrf_open() failed" in line
+               and any(m in line for m in _BUSY_MARKERS)
+               for line in text.splitlines())
 
 
 class _Stoppable(Protocol):
@@ -223,10 +277,75 @@ class _Stoppable(Protocol):
 
 
 _LIVE: weakref.WeakSet[_Stoppable] = weakref.WeakSet()
+# Strong references to running handles: _LIVE alone forgets a transmitter whose
+# handle the caller didn't keep. Pruned on every registration.
+_KEEP: set[_Stoppable] = set()
 
 
 def _register_live(proc_handle: _Stoppable) -> None:
+    for h in list(_KEEP):
+        if not h.is_alive():
+            _KEEP.discard(h)
+    _KEEP.add(proc_handle)
     _LIVE.add(proc_handle)
+
+
+class _StreamGuard:
+    # Lets the atexit backstop end a stream whose generator is still referenced
+    # when the script ends. Generator cleanup itself then runs too late: no
+    # thread can be started any more.
+    def __init__(self, proc: subprocess.Popen[Any]) -> None:
+        self._proc = proc
+
+    def is_alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def stop(self) -> None:
+        HackRF._interrupt_and_drain(self._proc, self._proc.stdout)
+
+
+_spawn_queue: queue.SimpleQueue[Any] | None = None
+_spawn_lock = threading.Lock()
+
+
+def _forget_spawner() -> None:
+    # threads don't survive a fork (multiprocessing); start a new one there
+    global _spawn_queue, _spawn_lock
+    _spawn_queue, _spawn_lock = None, threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_spawner)
+
+
+def _spawner(jobs: queue.SimpleQueue[Any]) -> None:
+    while True:
+        fut, args, kw = jobs.get()
+        try:
+            fut.set_result(subprocess.Popen(args, **kw))
+        except BaseException as e:                         # to the caller
+            fut.set_exception(e)
+        del fut, args, kw
+
+
+def _spawn_protected(args: list[str], **kw: Any) -> subprocess.Popen[Any]:
+    # For handles, which outlive the call. PR_SET_PDEATHSIG fires when the THREAD
+    # that forked ends, not the process, so a capture started from a worker
+    # thread stopped with that thread. Fork on one that lives as long as we do:
+    # a daemon thread, not an executor's, which ends when the main thread does.
+    global _spawn_queue
+    kw["preexec_fn"] = _deadman_preexec()
+    if (kw["preexec_fn"] is None
+            or threading.current_thread() is threading.main_thread()):
+        return subprocess.Popen(args, **kw)
+    with _spawn_lock:
+        if _spawn_queue is None:
+            _spawn_queue = queue.SimpleQueue()
+            threading.Thread(target=_spawner, args=(_spawn_queue,), daemon=True,
+                             name="hackrfpy-spawn").start()
+    fut: Future[subprocess.Popen[Any]] = Future()
+    _spawn_queue.put((fut, args, kw))
+    return fut.result()
 
 
 @atexit.register
@@ -300,7 +419,8 @@ class _Process:
     def stop(self, grace: float = 2.0) -> tuple[bytes, bytes, int | None]:
         # SIGINT lets hackrf_transfer flush + close the file cleanly so the
         # IQ stream isn't truncated mid-sample-pair.
-        if self._proc.poll() is None:
+        running = self._proc.poll() is None
+        if running:
             _interrupt(self._proc)
             try:
                 self._proc.wait(timeout=grace)
@@ -318,15 +438,28 @@ class _Process:
                     self._proc.kill()
                     self._proc.wait()
         self._stopped = True
+        args = [str(a) for a in self._proc.args]           # type: ignore[union-attr]
+        if _powers_antenna(args):
+            self._owner._check_antenna_off(args[0], self._proc.returncode, running)
         _LIVE.discard(self)         # no longer needs the atexit backstop
+        _KEEP.discard(self)
         return self.result()
 
     def wait(self) -> tuple[bytes, bytes, int | None]:
-        self._proc.wait()
+        while True:                  # in slices: see _run_once
+            try:
+                self._proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
         _LIVE.discard(self)
+        _KEEP.discard(self)
         return self.result()
 
     def result(self) -> tuple[bytes, bytes, int | None]:
+        if self._proc.poll() is not None and self._job:
+            job, self._job = self._job, None
+            _deadman_release(job)
         for t in self._threads:
             t.join(timeout=2.0)
         out = b"".join(self._out_chunks)
@@ -426,6 +559,7 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         self.last_transfer_stats: dict[str, Any] | None = None
         self._launched_at: datetime | None = None    # UTC, just before Popen
         self._stats_probe: dict[str, bool] = {}      # tool path -> has -B
+        self._help_cache: dict[str, str] = {}        # tool path -> usage text
         self._warned_no_stats = False
         # {"translated", "bytes_removed"} for the most recent `-r -` stream
         # (capture_array, capture_stream, capture(to_stdout=True), ...)
@@ -552,6 +686,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # Reject-by-default outside [lo, hi]; --force downgrades to a warning.
         # warn_below: a soft floor that only ever warns (e.g. low sample rate).
         value = float(value)
+        if not math.isfinite(value):
+            raise HackRFValueError(f"{name} must be a finite number, got {value}")
         if value < lo or value > hi:
             msg = (f"{name}={value:g} is outside the device range "
                    f"[{lo:g}, {hi:g}]")
@@ -575,7 +711,7 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         lo, hi, step = table
         try:
             v = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise HackRFValueError(f"{name} must be a number, got {value!r}")
         clamped = min(max(v, lo), hi)
         snapped = lo + ((clamped - lo) // step) * step
@@ -585,25 +721,34 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                 f"(snapped to device step <= request, range [{lo},{hi}]/{step}dB)")
         return snapped
 
+    def _check_count(self, name: str, value: float) -> int:
+        # hackrf_transfer -n 0 records nothing and hackrf_sweep -N 0 never ends
+        try:
+            n = int(value)
+        except (TypeError, ValueError, OverflowError):
+            raise HackRFValueError(f"{name} must be a number, got {value!r}")
+        if n < 1:
+            raise HackRFValueError(f"{name} must be at least 1, got {value!r}")
+        return n
+
     def _snap_baseband(self, value: float) -> float:
-        # Snap an explicit baseband BW to the nearest supported value.
+        # Round down to a supported filter; below the narrowest there is only
+        # the narrowest. The same as libhackrf, see constants.py.
         opts = C.BASEBAND_FILTER_BW_HZ
-        nearest = min(opts, key=lambda o: abs(o - value))
-        if nearest != value:
-            self.print_message(
-                f"[*] baseband BW {value/1e6:g} -> {nearest/1e6:g} MHz "
-                f"(nearest supported)")
-        return nearest
+        return max((o for o in opts if o <= value), default=opts[0])
 
     def _auto_baseband(self, sample_rate: float,
                        explicit: float | None = None) -> float:
-        # If unset, derive ~0.75x sample rate snapped to a supported BW. If set
-        # explicitly, snap it and warn when it exceeds the sample rate (a
-        # likely mistake -- you can't filter wider than you sample).
+        # If unset, derive 0.75x sample rate, rounded down to a supported BW. If
+        # set explicitly, round it, say so, and warn when it exceeds the sample
+        # rate (a likely mistake -- you can't filter wider than you sample).
         if explicit is None:
             target = sample_rate * C.BASEBAND_AUTO_FRACTION
             return self._snap_baseband(target)
         bw = self._snap_baseband(explicit)
+        if bw != explicit:
+            self.warn(f"baseband BW {explicit/1e6:g} -> {bw/1e6:g} MHz "
+                      f"(the supported filters are fixed)")
         if bw > sample_rate:
             self.warn(
                 f"baseband BW {bw/1e6:g} MHz exceeds sample rate "
@@ -710,6 +855,156 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                                 "(added in hackrf-tools 2022.09.1)")
         return self._stats_probe[path]
 
+    def _tool_help(self, key: str) -> str:
+        # A tool's own usage text: which options does THIS version have? Asking
+        # is safer than trying: an unknown option gets the usage text and, from
+        # some versions, exit status 0 as if all had gone well.
+        path = self.resolve(key)
+        if path not in self._help_cache:
+            try:
+                r = subprocess.run([path, "-h"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, timeout=10)
+                self._help_cache[path] = r.stdout.decode(errors="replace")
+            except (OSError, subprocess.TimeoutExpired):
+                self._help_cache[path] = ""
+        return self._help_cache[path]
+
+    def _tuning(self, freq: float, sample_rate: float, *, ppm: float = 0.0,
+                ppm_native: bool = False,
+                explicit_tuning: tuple[float, float, str] | None = None,
+                print_cmd: bool = False) -> tuple[int, int, list[str]]:
+        # The -f and -s to send for a wanted frequency and sample rate, and the
+        # further options that go with them (-C, -i/-o/-m, -F).
+        f, sr, extra = int(freq), int(sample_rate), []
+        try:
+            ppm = float(ppm)
+        except (TypeError, ValueError):
+            raise HackRFValueError(f"ppm must be a number, got {ppm!r}") from None
+        if not abs(ppm) <= C.PPM_MAX:                       # NaN too
+            raise HackRFValueError(
+                f"ppm is the crystal's error in parts per million, at most "
+                f"{C.PPM_MAX}; got {ppm:g}")
+        if ppm_native:
+            if ppm != int(ppm):
+                raise HackRFValueError(
+                    f"hackrf_transfer -C takes whole numbers, got {ppm:g}; "
+                    f"leave out ppm_native to use fractions")
+            if ppm:
+                extra += ["-C", str(int(ppm))]
+        elif ppm:
+            # The tool's own formula, rounding included, so a whole number gives
+            # the same result here as with -C. A Fraction, for exactness.
+            k = (1_000_000 - Fraction(str(ppm))) / 1_000_000
+            f, sr = int(f * k), int(sr * k + Fraction(1, 2))
+        if explicit_tuning is not None:
+            if ppm:
+                raise HackRFValueError("explicit_tuning can't be combined with "
+                                       "ppm: correct the two frequencies yourself")
+            extra += self._explicit_args(freq, explicit_tuning)
+
+        # hackrf_transfer since 2022 has limits of its own and needs -F to go
+        # past them: for allow_out_of_spec, or if the correction above moved a
+        # valid value just over the edge. Older ones have neither.
+        def outside(a: float, b: float) -> bool:
+            return not (C.FREQ_MIN_HZ <= a <= C.FREQ_MAX_HZ
+                        and C.SR_MIN <= b <= C.SR_MAX)
+        if ((outside(f, sr) and (self.allow_out_of_spec
+                                 or not outside(freq, sample_rate)))
+                and (print_cmd or "[-F force]" in self._tool_help("transfer"))):
+            extra += ["-F"]
+        return f, sr, extra
+
+    @staticmethod
+    def _explicit_args(freq: float, tuning: tuple[float, float, str]) -> list[str]:
+        # hackrf_transfer -i -o -m. It ignores -f then, so make sure that freq,
+        # which the sidecar and last_params go by, is what it will tune to.
+        try:
+            if_hz, lo_hz, path = tuning
+            if_hz, lo_hz = float(if_hz), float(lo_hz)
+        except (TypeError, ValueError):
+            raise HackRFValueError(
+                "explicit_tuning is (if_hz, lo_hz, 'bypass' | 'low' | 'high')"
+            ) from None
+        tunes_to = {"bypass": if_hz, "low": abs(if_hz - lo_hz),
+                    "high": if_hz + lo_hz}
+        if path not in tunes_to:
+            raise HackRFValueError(
+                f"explicit_tuning filter must be one of {tuple(tunes_to)}, "
+                f"got {path!r}")
+        if not abs(tunes_to[path] - freq) < 1:
+            raise HackRFValueError(
+                f"explicit_tuning {tuning} tunes to {tunes_to[path]/1e6:g} MHz, "
+                f"not to the {freq/1e6:g} MHz asked for")
+        args = ["-i", str(int(if_hz)), "-m", str(list(tunes_to).index(path))]
+        return args if path == "bypass" else [*args, "-o", str(int(lo_hz))]
+
+    # =================================================================
+    # Hardware trigger (hackrf_transfer -H)
+    # =================================================================
+    def _run_triggered(self, argv: list[Any], secs: float, *,
+                       timeout: float | None,
+                       on_armed: Callable[[], Any] | None = None,
+                       on_stderr: Callable[[str], None] | None = None,
+                       print_cmd: bool = False, kind: str = "rx") -> Any:
+        # Run hackrf_transfer with -H and wait for it: until the trigger, for at
+        # most `timeout` seconds (None: for ever, as the tool does), and then
+        # for the `secs` that the transfer takes. argv must bound itself.
+        if timeout is not None and not 0 < float(timeout) <= threading.TIMEOUT_MAX:
+            raise HackRFValueError(
+                f"trigger_timeout must be a number of seconds, or None to wait "
+                f"for ever; got {timeout!r}")
+        # before 2022 the option took a value
+        old = not print_cmd and "[-H hw_sync_enable]" in self._tool_help("transfer")
+        argv = [*argv, "-H", *(["1"] if old else [])]
+        if print_cmd:
+            return self._run(argv, print_cmd=True)
+        t0 = time.monotonic()
+        self._launched_at = datetime.now(timezone.utc)
+        handle = self._run(argv, mode="handle", kind=kind)
+        armed, triggered = False, None
+        problem = None
+        try:
+            while handle.is_alive() and problem is None:
+                said = b"".join(list(handle._err_chunks))
+                now = time.monotonic()
+                # it reports once a second: this, or a line of statistics
+                if not armed and re.search(rb"Waiting for (trigger|sync)", said):
+                    armed = True
+                    if on_armed is not None:
+                        on_armed()
+                if triggered is None and _STATS_LINE.search(said):
+                    triggered = now
+                if triggered is None:
+                    if timeout is not None and now - t0 > float(timeout):
+                        problem = f"no trigger within {float(timeout):g} s"
+                elif now - triggered > secs + 5:
+                    problem = "did not end after the trigger"
+                time.sleep(0.02)
+        finally:
+            if handle.is_alive():
+                handle.stop()
+        out, err, rc = handle.wait()
+        self._launched_at = datetime.now(timezone.utc) - timedelta(seconds=secs)
+        if on_stderr is not None:
+            on_stderr(self._text_of(err))
+        if problem is not None:
+            raise HackRFDeviceError(f"hackrf_transfer: {problem}")
+        if rc not in (0, None):
+            raise HackRFDeviceError(
+                f"hackrf_transfer exited {rc}: {self._text_of(err).strip()}")
+        return out, err, rc
+
+    @staticmethod
+    def ppm_error(true_hz: float, seen_hz: float) -> float:
+        """The ppm= to use, from a signal of known frequency.
+
+        true_hz is where a signal is known to be (a broadcast carrier, say),
+        seen_hz where this board shows it without any correction. A board whose
+        crystal runs fast shows signals too low, and gets a positive number.
+        """
+        return (float(true_hz) / float(seen_hz) - 1) * 1e6
+
     def _warn_no_stats(self, why: str) -> None:
         # once per instance: a scan of many short captures should not repeat it
         if not self._warned_no_stats:
@@ -770,8 +1065,20 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
             # str flow onward; keep the guard a real, typed error
             raise HackRFDeviceError(
                 "hackrf_info output could not be parsed into a device dict")
-        if not info.get("boards"):
+        boards = info.get("boards") or []
+        if not boards:
             raise HackRFDeviceError("no HackRF board detected")
+        if serial:
+            boards = [b for b in boards
+                      if (b.get("serial_number") or "").endswith(str(serial))]
+            if not boards:
+                raise HackRFDeviceError(f"no board with serial {serial} detected")
+        # hackrf_info lists a board it could not open, without its identity
+        if not any(b.get("board_id_number") or b.get("firmware_version")
+                   for b in boards):
+            raise HackRFDeviceError(
+                "a board is connected but could not be opened: another program "
+                "is using it, or access to it is not permitted")
         h._probed = info
         h._warn_if_firmware_stale(info)
         return h
@@ -798,8 +1105,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
              read_samples: int = 65536,
              on_stderr: Callable[[str], None] | None = None,
              uninterruptible: bool = False,
-             on_start: Callable[[subprocess.Popen[Any]], None] | None = None
-             ) -> Any:
+             on_start: Callable[[subprocess.Popen[Any]], None] | None = None,
+             feed_stdin: bool = False) -> Any:
         # argv: full command list whose [0] is a TOOLS key, e.g.
         #       ["transfer", "-r", "out.iq", ...]; resolved to a real path here.
         #
@@ -826,12 +1133,17 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # on_start: "stream" mode only. Called with each child as it is
         #            launched (again on a busy retry), so its owner can stop it
         #            from another thread. If it raises, the child is reaped.
+        #
+        # feed_stdin: "handle" mode only. The child reads from a pipe,
+        #            handle._proc.stdin (see _txfeed.py).
         resolved = [self.resolve(argv[0])] + [str(a) for a in argv[1:]]
         if self.serial and argv[0] in C.TOOLS_WITH_SERIAL:
             resolved[1:1] = ["-d", str(self.serial)]
 
         if print_cmd:
-            print(" ".join(resolved))
+            # quoted, so that it can be pasted into a shell
+            print(subprocess.list2cmdline(resolved) if os.name == "nt"
+                  else shlex.join(resolved))
             return None
 
         self.print_message("[*] exec: " + " ".join(resolved))
@@ -842,11 +1154,15 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         if mode == "handle":
             # Tier C (OS dead-man): same gate as the atexit registry below.
             protected = kind == "tx" or self.backstop_rx
-            preexec = _deadman_preexec() if protected else None
-            proc = subprocess.Popen(resolved, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    creationflags=_CREATION_FLAGS,
-                                    preexec_fn=preexec)
+            kw: dict[str, Any] = dict(
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=_CREATION_FLAGS)
+            if feed_stdin:
+                kw["stdin"] = subprocess.PIPE
+            # unprotected means it may outlive us: don't let SIGPIPE end it at
+            # the first statistics line it prints after that
+            proc: Any = (_spawn_protected(resolved, **kw) if protected else
+                         subprocess.Popen(resolved, restore_signals=False, **kw))
             handle = _Process(proc, self, kind=kind)
             if protected:
                 handle._job = _deadman_attach(proc)
@@ -857,10 +1173,20 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
         if mode == "timed" and duration is None:
             raise HackRFValueError("timed mode requires duration")
+        if mode == "timed":
+            # checked BEFORE the launch: a bad value used to raise from
+            # communicate() with the child already running
+            try:
+                duration = float(duration)              # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                raise HackRFValueError(
+                    f"duration must be a number, got {duration!r}") from None
+            if not 0 <= duration <= threading.TIMEOUT_MAX:
+                raise HackRFValueError(f"duration out of range: {duration!r}")
 
         for _busy_attempt in range(max(0, int(self.busy_retries)) + 1):
-            out, err, rc = self._run_once(resolved, mode, duration, text,
-                                          uninterruptible)
+            out, err, rc, cut = self._run_once(resolved, mode, duration, text,
+                                               uninterruptible, kind)
             if on_stderr is not None:
                 on_stderr(self._text_of(err))
             blob = self._text_of(err) + self._text_of(out)
@@ -873,8 +1199,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                           f"({_busy_attempt + 1}/{self.busy_retries})")
                 time.sleep(delay)
 
-        # timed runs end via our SIGINT, so a non-zero rc there is expected.
-        if check and mode != "timed" and rc not in (0, None):
+        # after our own SIGINT a non-zero rc is expected; without it the tool
+        # gave up by itself (no board, bad source, ...).
+        if check and not cut and rc not in (0, None):
             errtxt = self._text_of(err)
             detail = errtxt.strip()
             if not detail:
@@ -897,53 +1224,89 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
 
     def _run_once(self, resolved: list[Any], mode: str,
                   duration: float | None, text: bool,
-                  uninterruptible: bool = False) -> tuple[Any, Any, Any]:
+                  uninterruptible: bool = False, kind: str = "rx"
+                  ) -> tuple[Any, Any, Any, bool]:
+        # The last item says whether WE ended the child (end of `duration`).
         self._launched_at = datetime.now(timezone.utc)
+        # A transmitter must not outlive us here either: `duration` is counted in
+        # this process, so if it dies nobody else would stop the child.
+        # Nor should antenna power, which goes off when the tool exits cleanly.
+        guard = kind == "tx" or _powers_antenna(resolved)
         proc = subprocess.Popen(resolved, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=text,
                                 creationflags=_CREATION_FLAGS,
                                 # a terminal sends Ctrl-C to its whole process
                                 # group; a new session keeps the child out of
                                 # it (on Windows _CREATION_FLAGS already does)
-                                start_new_session=uninterruptible)
+                                start_new_session=uninterruptible,
+                                preexec_fn=_deadman_preexec() if guard else None)
         while uninterruptible:
             # Killing a firmware write half way can brick the board, which is
             # worse than an ignored Ctrl-C.
             try:
                 out, err = proc.communicate()
-                return out, err, proc.returncode
+                return out, err, proc.returncode, False
             except KeyboardInterrupt:
                 self.warn("still writing firmware: Ctrl-C is ignored until it "
                           "finishes. Don't unplug the board.")
+        job = None
+        cut = False
         try:
-            if mode == "timed":
-                # communicate(timeout=) drains stdout/stderr WHILE waiting, so
-                # a chatty child can't fill the pipe and stall (the old poll
-                # loop drained nothing until the end).
+            job = _deadman_attach(proc) if guard else None
+            end = None if duration is None or mode != "timed" else (
+                time.monotonic() + duration)
+            while True:
+                # communicate() drains stdout/stderr WHILE waiting, so a chatty
+                # child can't fill the pipe and stall. In short slices, because
+                # on Windows (before Python 3.14) Ctrl-C can't interrupt the
+                # wait itself, and the child, in its own process group, doesn't
+                # see the Ctrl-C either.
+                step = 0.25 if end is None else min(0.25, end - time.monotonic())
                 try:
-                    out, err = proc.communicate(timeout=duration)
+                    out, err = proc.communicate(timeout=max(0.0, step))
+                    break
                 except subprocess.TimeoutExpired:
-                    out, err = self._sigint_and_reap(proc)
-            else:
-                out, err = proc.communicate()
-        except KeyboardInterrupt:
-            # Stop the child cleanly, then RE-RAISE. Swallowing Ctrl-C here
+                    if end is not None and time.monotonic() >= end:
+                        cut = True
+                        out, err = self._sigint_and_reap(proc)
+                        break
+        except BaseException:
+            # Ctrl-C, but also SystemExit from a signal handler: whatever it
+            # is, stop the child cleanly, then RE-RAISE. Swallowing Ctrl-C here
             # made it impossible to break out of multi-_run loops (segmented
             # capture would just start the next segment).
-            self._sigint_and_reap(proc)
+            cut = True
+            if proc.poll() is None:
+                self._sigint_and_reap(proc)
             raise
-        return out, err, proc.returncode
+        finally:
+            _deadman_release(job)
+            if _powers_antenna(resolved):
+                self._check_antenna_off(resolved[0], proc.returncode, cut)
+        return out, err, proc.returncode, cut
 
     @staticmethod
     def _sigint_and_reap(proc: subprocess.Popen[Any],
                          grace: float = 5.0) -> tuple[Any, Any]:
         # SIGINT (clean flush/close in hackrf_*), bounded wait, escalate.
-        _interrupt(proc)
         try:
-            return proc.communicate(timeout=grace)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            return proc.communicate()
+            _interrupt(proc)
+            try:
+                return proc.communicate(timeout=grace)
+            except subprocess.TimeoutExpired:
+                # hackrf_transfer handles SIGTERM like SIGINT, so a hung one
+                # survives this too: the last rung has to be kill()
+                proc.terminate()
+                try:
+                    return proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    return proc.communicate()
+        except BaseException:            # a second Ctrl-C: no more waiting
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            raise
 
     def _stream(self, resolved: list[str], text: bool = False,
                 read_samples: int = 65536,
@@ -956,11 +1319,17 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # error can no longer be a stale-claim race and is raised as-is.
         for _busy_attempt in range(max(0, int(self.busy_retries)) + 1):
             yielded = False
+            inner = self._stream_once(resolved, text, read_samples,
+                                      on_stderr, on_start)
             try:
-                for item in self._stream_once(resolved, text, read_samples,
-                                              on_stderr, on_start):
-                    yielded = True
-                    yield item
+                # closed explicitly: an exception raised while the garbage
+                # collector closes a generator (a second Ctrl-C) is swallowed
+                try:
+                    for item in inner:
+                        yielded = True
+                        yield item
+                finally:
+                    inner.close()
                 return
             except HackRFDeviceError as e:
                 if (yielded or not _is_busy(str(e))
@@ -993,7 +1362,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         # nothing and looking like an empty-but-successful run.
         proc = subprocess.Popen(resolved, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=text,
-                                creationflags=_CREATION_FLAGS)
+                                creationflags=_CREATION_FLAGS,
+                                restore_signals=not _closes_on_epipe(resolved))
         # PIPE is always requested above, so these are never None. Typed Any
         # because the concrete class depends on `text`: BufferedReader in binary
         # mode (which is where .read1 comes from) vs TextIOWrapper in text mode.
@@ -1014,6 +1384,11 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                              daemon=True)
         t.start()
         broke_out = True
+        powered = _powers_antenna(resolved)
+        stopped = False
+        guard = _StreamGuard(proc)
+        if on_start is None:             # else its owner is on the backstop
+            _LIVE.add(guard)
         try:
             if on_start is not None:
                 on_start(proc)
@@ -1035,46 +1410,65 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                     yield chunk
             broke_out = False  # natural EOF, not a caller break
         finally:
-            if proc.poll() is None and on_stderr is not None:
-                self._interrupt_and_drain(proc, stdout)
-            elif proc.poll() is None:
-                _interrupt(proc)
-                # brief window with the pipe OPEN: a well-behaved child's
-                # SIGINT handler runs (flush, marker, clean close) and it
-                # exits here
-                try:
-                    proc.wait(timeout=0.5)
-                except subprocess.TimeoutExpired:
-                    pass
-            if proc.poll() is None:
-                # Still alive: with the consumer gone, the 64 KB pipe fills
-                # in milliseconds at capture rates and the child is stuck
-                # inside write(); its SIGINT/SIGTERM handlers only set an
-                # exit flag a blocked write never returns to check. On real
-                # hardware the old interrupt->wait->terminate sequence left
-                # hackrf_transfer frozen in write(), HOLDING THE USB CLAIM
-                # until interpreter exit, and every later open failed
-                # "Resource busy". Closing our read end turns the frozen
-                # write into EPIPE/SIGPIPE so the child can die (the kernel
-                # releases the claim on any death) -- then finish the
-                # ladder, which previously stopped at an unreaped
-                # terminate().
-                try:
-                    stdout.close()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
+            try:
+                stopped = proc.poll() is None
+                if stopped and (on_stderr is not None or powered):
+                    # With antenna power on the tool has to reach hackrf_close():
+                    # the board switches the power off when it is told to go idle,
+                    # not when the program using it dies. The quicker teardown
+                    # below can end the tool before that.
+                    self._interrupt_and_drain(proc, stdout)
+                elif proc.poll() is None:
+                    _interrupt(proc)
+                    # brief window with the pipe OPEN: a well-behaved child's
+                    # SIGINT handler runs (flush, marker, clean close) and it
+                    # exits here
                     try:
-                        proc.wait(timeout=1.0)
+                        proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+                        pass
+                if proc.poll() is None:
+                    # Still alive: with the consumer gone, the 64 KB pipe fills
+                    # in milliseconds at capture rates and the child is stuck
+                    # inside write(); its SIGINT/SIGTERM handlers only set an
+                    # exit flag a blocked write never returns to check. On real
+                    # hardware the old interrupt->wait->terminate sequence left
+                    # hackrf_transfer frozen in write(), HOLDING THE USB CLAIM
+                    # until interpreter exit, and every later open failed
+                    # "Resource busy". Closing our read end turns the frozen
+                    # write into EPIPE/SIGPIPE so the child can die (the kernel
+                    # releases the claim on any death) -- then finish the
+                    # ladder, which previously stopped at an unreaped
+                    # terminate().
+                    try:
+                        stdout.close()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+            except BaseException:
+                # A second Ctrl-C (or a teardown step that failed): no more
+                # waiting. Leaving now would keep the child frozen in write()
+                # with the USB claim, since subprocess keeps the pipe open.
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if powered:
+                    self._check_antenna_off(resolved[0], proc.returncode, True)
+                raise
             if on_stderr is not None:
                 t.join(timeout=2.0)
                 on_stderr("".join(self._text_of(d) for d in list(err_tail)))
+            if powered:
+                self._check_antenna_off(resolved[0], proc.returncode,
+                                        stopped and broke_out)
         if not broke_out and proc.returncode not in (0, None):
             t.join(timeout=2.0)   # let the drain finish before reading it
             err = (b"" if not text else "").join(err_tail)
@@ -1084,10 +1478,25 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
                 f"{os.path.basename(resolved[0])} exited "
                 f"{proc.returncode}: {err.strip()}")
 
+    def _check_antenna_off(self, tool: str, rc: int | None,
+                           stopped: bool) -> None:
+        # Did the tool end by itself (and so close the board), or was it killed?
+        # A negative status is a signal on POSIX. On Windows a tool we stopped
+        # and that then failed was killed, by us or by Ctrl-Break.
+        if rc is None or rc == 0:
+            return
+        if rc < 0 or rc == _WIN_CONTROL_C_EXIT or (
+                sys.platform == "win32" and stopped):
+            self.warn(
+                f"antenna power may still be ON: {os.path.basename(tool)} was "
+                f"killed before it could tell the board to go idle. Run "
+                f"`hrf info`, which opens and closes the board, or unplug it.")
+
     @staticmethod
     def _interrupt_and_drain(proc: subprocess.Popen[Any], stdout: Any,
                              grace: float = 3.0) -> None:
-        # Stream teardown for when the end-of-run summary is wanted.
+        # Stream teardown for when the end-of-run summary is wanted, or the tool
+        # must get to hackrf_close() (antenna power).
         #
         # hackrf_transfer prints it after hackrf_stop_rx(), which waits for the
         # USB callback, which is inside fwrite() to our pipe. If we interrupt
@@ -1104,8 +1513,8 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
             except (OSError, ValueError):
                 pass
 
-        threading.Thread(target=_discard, daemon=True).start()
         _interrupt(proc)
+        threading.Thread(target=_discard, daemon=True).start()
         try:
             proc.wait(timeout=grace)
             return
@@ -1177,7 +1586,7 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
     def gain_db(lna: int = 0, vga: int = 0, amp: bool = False) -> float:
         """Total configured receive gain chain in dB (LNA + VGA + optional amp)."""
         # Total RX gain through the chain in dB: LNA (IF) + VGA (baseband) +
-        # the fixed ~14 dB front-end amp if enabled. This is the quantity that
+        # the fixed ~11 dB front-end amp if enabled. This is the quantity that
         # makes a raw dBFS reading ambiguous -- the SAME signal reads ~36 dB
         # different between min and max gain.
         return float(lna) + float(vga) + (C.AMP_DB if amp else 0.0)
@@ -1211,8 +1620,9 @@ class HackRF(InfoMixin, CaptureMixin, TransmitMixin, SweepMixin, DeviceMixin):
         #               it is subtracted to flatten the front-end response
         #               (Level 2). The library ships NO built-in curve, because
         #               front-end response varies per unit.
-        dbfs = (iq_or_dbfs if isinstance(iq_or_dbfs, (int, float))
-                else self.power_dbfs(iq_or_dbfs))
+        # ndim 0: a plain number or a numpy one, e.g. from level.max()
+        dbfs = (float(iq_or_dbfs) if np.ndim(iq_or_dbfs) == 0
+                else self.power_dbfs(np.asarray(iq_or_dbfs)))
         lp = self.last_params or {}
         if lna is None:
             lna = lp.get("lna_gain", lp.get("lna", 0))
@@ -1275,8 +1685,10 @@ def parse_freq(txt: str | float | int) -> float:
         mult = {"k": 1e3, "m": 1e6, "g": 1e9}[s[-1].lower()]
         s = s[:-1]
     try:
-        return float(s) * mult
-    except ValueError:
+        # Decimal: 4.1 * 1e9 is 4099999999.9999995 in floating point, and the
+        # tools take whole Hz, so it would come out 1 Hz low
+        return float(Decimal(s) * int(mult))
+    except (ValueError, ArithmeticError):
         raise HackRFValueError(
             f"could not parse frequency {txt!r} "
             f"(try 433.92M, 1.09G, 2.5k, or plain Hz)")
@@ -1292,12 +1704,26 @@ def load_iq(path: str, count: int | None = None,
 
     count:           number of complex samples to read (None = all)
     offset_samples:  complex samples to skip from the start of the file
+
+    Also reads 8-bit stereo .wav recordings, to the same values.
     """
+    if is_wav(path):
+        info = wav_info(path)
+        skip = min(int(offset_samples), info["samples"])
+        n = info["samples"] - skip
+        n = n if count is None else min(n, int(count))
+        u = np.fromfile(path, dtype=np.uint8, count=2 * n,
+                        offset=info["data_offset"] + 2 * skip)
+        return _to_complex((u ^ 0x80).view(np.int8))
     n_bytes = -1 if count is None else int(count) * C.BYTES_PER_SAMPLE
     a = np.fromfile(path, dtype=np.int8, count=n_bytes,
                     offset=int(offset_samples) * C.BYTES_PER_SAMPLE)
     if a.size % 2:
         a = a[:-1]
+    return _to_complex(a)
+
+
+def _to_complex(a: np.ndarray) -> np.ndarray:
     iq = np.empty(a.size // 2, dtype=np.complex64)   # fast direct construction
     iq.real = a[0::2]
     iq.imag = a[1::2]

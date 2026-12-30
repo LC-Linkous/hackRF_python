@@ -147,9 +147,11 @@ def test_sweep_to_file_text_and_binary(tmp_path, monkeypatch):
     assert "-I" in seen["argv"] and "-B" not in seen["argv"]   # -I wins
 
 
-def test_transmit_cw_requires_tx_mode():
+def test_transmit_cw_requires_tx_mode(monkeypatch):
     from hackrfpy.exceptions import HackRFModeError
     h = HackRF()
+    # if the gate ever breaks, this must not key a real transmitter
+    monkeypatch.setattr(h, "_run", lambda *a, **k: pytest.fail("launched"))
     assert h.mode == C.MODE_RX
     with pytest.raises(HackRFModeError):
         h.transmit_cw(433.92e6, 8e6, amplitude=100)

@@ -32,7 +32,7 @@ from typing import Any, Callable, Generator, Iterator, Literal
 import numpy as np
 
 from ._host import HostOps
-from .exceptions import HackRFDeviceError
+from .exceptions import HackRFDeviceError, HackRFValueError
 
 
 class _Stopped(Exception):
@@ -66,17 +66,31 @@ class PersistentReceiver:
     # use) and runs continuously until close()/__exit__.
     def __init__(self, hackrf: HostOps, freq: float, sample_rate: float, *,
                  lna: int = 16, vga: int = 20, amp: bool = False,
+                 bias_tee: bool = False,
                  baseband_bw: float | None = None,
                  read_samples: int = 131072,
-                 buffer_stats: bool = False) -> None:
+                 settle_secs: float | None = None,
+                 buffer_stats: bool = False,
+                 ppm: float = 0.0, ppm_native: bool = False,
+                 explicit_tuning: tuple[float, float, str] | None = None
+                 ) -> None:
+        if settle_secs is not None and not 0 <= float(settle_secs) < 3600:
+            raise HackRFValueError(
+                f"settle_secs must be from 0 to 3600 seconds, got {settle_secs!r}")
         self._h = hackrf
         self.freq = freq
         self.sample_rate = sample_rate
         self.lna = lna
         self.vga = vga
         self.amp = amp
+        self.bias_tee = bool(bias_tee)      # DC on the antenna connector
         self.baseband_bw = baseband_bw
         self.read_samples = read_samples
+        self.settle_secs = settle_secs
+        self.ppm, self.ppm_native = ppm, ppm_native
+        self.explicit_tuning = explicit_tuning
+        self._started = False       # start() has run
+        self.settled_samples = 0    # samples start() threw away
         self._gen: Generator[bytes, None, None] | None = None   # raw-bytes stream
         self._carry = b""           # leftover bytes between reads (odd splits)
         self._closed = False        # stop requested: nobody may start reading
@@ -86,6 +100,7 @@ class PersistentReceiver:
         self._lock = threading.Lock()
         self._owner: int | None = None              # thread holding _lock
         self._proc: subprocess.Popen[bytes] | None = None
+        self._flowed = self._ended = False     # got data; stream is over
         self._stopped_inside = False   # stop() ran in the reading thread itself
         self.total_samples = 0      # cumulative samples served
         self.buffer_stats = buffer_stats
@@ -124,9 +139,17 @@ class PersistentReceiver:
         self.freq, self.sample_rate = freq, sample_rate
         self.lna, self.vga, self.amp = lna, vga, amp
         h._record_params(freq=freq, sample_rate=sample_rate, lna=lna, vga=vga,
-                         amp=amp, baseband_bw=bw, mode="rx")
-        argv = ["transfer", "-r", "-", "-f", int(freq), "-s", int(sample_rate),
-                "-l", lna, "-g", vga, "-a", 1 if amp else 0, "-b", int(bw)]
+                         amp=amp, bias_tee=self.bias_tee, baseband_bw=bw,
+                         ppm=self.ppm, mode="rx")
+        f_hw, sr_hw, extra = h._tuning(
+            freq, sample_rate, ppm=self.ppm, ppm_native=self.ppm_native,
+            explicit_tuning=self.explicit_tuning)
+        argv = ["transfer", "-r", "-", "-f", f_hw, "-s", sr_hw,
+                "-l", lna, "-g", vga, "-a", 1 if amp else 0, "-b", int(bw),
+                # always explicit: 2026.01 firmware remembers "on" from an
+                # earlier run and applies it again if nothing is sent
+                "-p", 1 if self.bias_tee else 0,
+                *extra]
         h._reset_transfer()
         on_stderr = None
         if self.buffer_stats:
@@ -150,6 +173,42 @@ class PersistentReceiver:
             pass
         return self._gen
 
+    def start(self) -> None:
+        """Start receiving now, and drop what arrives during settle_secs.
+
+        Without this the tool starts at the first read. Blocks until the first
+        samples are in and settle_secs have passed since, so that an antenna
+        amplifier powered by bias_tee is up before the samples you read. Raises
+        HackRFDeviceError if the board can't be used. Called for you if
+        settle_secs was given to open_receiver(); a second call does nothing.
+        """
+        gen = self._ensure_open()
+        if self._started:
+            return
+        self._started = True
+        settle, end = float(self.settle_secs or 0), None
+        dropped = 0
+        # Keep reading throughout: a full pipe would stall the tool, and what
+        # it held would be old samples.
+        while end is None or time.monotonic() < end:
+            chunk = self._next(gen)
+            if chunk is None:
+                break
+            if end is None:
+                end = time.monotonic() + settle
+                if not settle:                  # nothing to drop
+                    self._carry = chunk
+                    return
+            dropped += len(chunk)
+            # an odd byte is the I of the next sample: keep I and Q in step
+            self._carry = chunk[-1:] if dropped % 2 else b""
+        self.settled_samples = dropped // 2
+
+    def _reader(self) -> Generator[bytes, None, None]:
+        if self.settle_secs is not None and not self._started:
+            self.start()
+        return self._ensure_open()
+
     def _on_start(self, proc: subprocess.Popen[bytes]) -> None:
         # Publish the child, THEN check: stop() sets _closed and then looks for
         # a child, so whichever comes second sees the other. This also covers
@@ -165,8 +224,14 @@ class PersistentReceiver:
                 return None
             self._owner = threading.get_ident()
             try:
-                return next(gen, None)
-            except (_Stopped, HackRFDeviceError):
+                chunk = next(gen, None)
+                self._flowed = True
+                self._ended = chunk is None
+                return chunk
+            except BaseException as e:
+                self._ended = True
+                if not isinstance(e, (_Stopped, HackRFDeviceError)):
+                    raise
                 # after stop(), however the child ended is not a failure
                 if self._closed:
                     return None
@@ -181,7 +246,11 @@ class PersistentReceiver:
         self.transfer_stats = self._h.last_transfer_stats
 
     def __enter__(self) -> PersistentReceiver:
-        self._ensure_open()
+        try:
+            self._reader()
+        except BaseException:           # __exit__ won't be called
+            self.close()
+            raise
         return self
 
     def __exit__(self, exc_type: type[BaseException] | None,
@@ -286,7 +355,10 @@ class PersistentReceiver:
         # receiver was silently never reaped on interpreter shutdown.
         if self._closed:
             return self._child_running()
-        return self._gen is not None
+        if self._gen is None or self._ended:
+            return False
+        # not started yet, or between device-busy retries: still in business
+        return not self._flowed or self._child_running()
 
     # ---- data access -------------------------------------------------------
     def read(self, n_samples: int) -> np.ndarray:
@@ -299,7 +371,7 @@ class PersistentReceiver:
         # Pulls and decodes raw bytes from the persistent stream until it has
         # enough; carries any partial trailing pair between calls. No new
         # process is launched -- this is the whole point.
-        gen = self._ensure_open()
+        gen = self._reader()
         need_bytes = int(n_samples) * 2          # 2 int8 per complex sample
         # Collect chunks and join once: `bytes += chunk` copies everything read
         # so far on every append. Checking the carry first also means a small
@@ -334,7 +406,13 @@ class PersistentReceiver:
         # _run is even, but a pipe is free to return fewer bytes than
         # asked, so the odd case is real. Carry the byte in self._carry,
         # the same buffer read() uses, so blocks() and read() can be mixed.
-        gen = self._ensure_open()
+        gen = self._reader()
+        cut = len(self._carry) - (len(self._carry) % 2)
+        if cut:                          # whole samples left over by read()
+            buf, self._carry = self._carry, self._carry[cut:]
+            iq = self._h.decode_iq(buf[:cut])
+            self.total_samples += len(iq)
+            yield iq
         while (chunk := self._next(gen)) is not None:
             buf = self._carry + chunk
             cut = len(buf) - (len(buf) % 2)
@@ -349,10 +427,11 @@ class PersistentReceiver:
         """Invoke on_block(iq) per block until it returns False or the stream ends."""
         # Inverted loop over blocks(): call on_block(iq, total) per block;
         # stop on False, on max_samples, or stream end.
+        start = self.total_samples           # max_samples is for this call
         for iq in self.blocks():
             cont = on_block(iq, self.total_samples)
             if cont is False:
                 break
-            if max_samples is not None and self.total_samples >= max_samples:
+            if max_samples is not None and self.total_samples - start >= max_samples:
                 break
         return self.total_samples

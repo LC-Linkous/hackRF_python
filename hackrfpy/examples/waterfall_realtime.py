@@ -63,9 +63,8 @@ cbar = None
 width = None                 # locked to the first COMPLETE sweep's bin count
 history = []
 
-# assemble all rows sharing a timestamp into one spectrum line
+# the segments of one pass, assembled into one spectrum line
 sweep_bins = {}
-last_time = None
 sweeps_seen = 0
 
 
@@ -146,11 +145,12 @@ print(f"[*] live waterfall {F_MIN/1e6:.0f}-{F_MAX/1e6:.0f} MHz "
 try:
     with h.sweep_stream(F_MIN, F_MAX) as rows:
         for row in rows:
-            if last_time is not None and row["time"] != last_time and sweep_bins:
+            # a segment that comes round again starts a new pass; the timestamp
+            # says nothing about that (hackrf_sweep stamps rows as they come)
+            if row["hz_low"] in sweep_bins:
                 sweeps_seen += 1
                 flush_line()
             sweep_bins[row["hz_low"]] = np.array(row["db"])
-            last_time = row["time"]
 except KeyboardInterrupt:
     pass    # context manager has already reaped the child on the way out
 

@@ -64,7 +64,8 @@ def test_from_device_probes_and_warns_on_old_firmware(stub_device, caplog):
         "hackrf_info version: 2019.12.1",
         "libhackrf version: 2019.12.1 (0.5)",
         "Found HackRF", "Index: 0",
-        "Serial number: 000000000000000000000000deadbeef"]))
+        "Serial number: 000000000000000000000000deadbeef",
+        "Board ID Number: 2 (HackRF One)"]))
     with caplog.at_level(logging.WARNING, logger="hackrfpy"):
         dev = HackRF.from_device(tools_dir=h.tools_dir)
     assert dev._probed["boards"]

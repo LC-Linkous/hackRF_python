@@ -310,9 +310,19 @@ class Session:
                "command": " ".join(sys.argv), "note": self.args.note,
                "environment": self.env, "patch_verification": self.verify,
                "checks": [vars(c) for c in self.checks]}
-        self._text("report.json", json.dumps(_clean(doc), indent=2))
+        self._text("report.json", json.dumps(self.scrub(_clean(doc)), indent=2))
         self._text("report.md", self._markdown())
         self._text("log.txt", "\n".join(self.log) + "\n")
+
+    def scrub(self, x):
+        # by value, before json.dumps: that writes "é" as \\u00e9, and a user
+        # name spelled that way is not recognised
+        if isinstance(x, str):
+            return self.red(x)
+        if isinstance(x, dict):
+            return {self.red(k) if isinstance(k, str) else k: self.scrub(v)
+                    for k, v in x.items()}
+        return [self.scrub(v) for v in x] if isinstance(x, (list, tuple)) else x
 
     def _text(self, name, text):
         (self.dir / name).write_text(self.red(text), encoding="utf-8", newline="\n")
@@ -622,7 +632,7 @@ def check_file(s, c):
                   f"after the call")
         s.save_iq("file_capture.iq", raw)
         if not s.args.no_iq:
-            s._text("iq/file_capture.full.sigmf-meta", json.dumps(meta, indent=2))
+            s._text("iq/file_capture.full.sigmf-meta", json.dumps(s.scrub(meta), indent=2))
     c.data["rows"] = rows
     s.confirm("1a. Overruns, file captures", s.counted(counted),
               ", ".join(f"{r['rate'] / 1e6:g} Msps: {r['stats']['overruns']} "

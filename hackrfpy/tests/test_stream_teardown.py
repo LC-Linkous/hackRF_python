@@ -18,20 +18,25 @@
 #   Author(s): Lauren Linkous
 ##--------------------------------------------------------------------\\
 
+import subprocess
 import time
 
 
-def test_breakout_reaps_flooding_writer(stub_device):
+def test_breakout_reaps_flooding_writer(stub_device, monkeypatch):
     # a deaf, flooding child: blocked in write() once we stop reading,
     # immune to the flag-setting signals -- the hardware failure mode
     h = stub_device(transfer=dict(stdout_flood=8_000_000,
                                   ignore_interrupt=True))
+    procs, popen = [], subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen",
+                        lambda *a, **k: procs.append(popen(*a, **k)) or procs[-1])
     gen = h._run(["transfer", "-r", "-"], mode="stream")
     next(gen)                       # stream is live; now abandon it
     t0 = time.monotonic()
     gen.close()                     # GeneratorExit -> teardown under test
     took = time.monotonic() - t0
     assert took < 6.0, f"teardown took {took:.1f}s -- ladder not bounded"
+    assert procs[0].poll() is not None, "the child was left running"
 
 
 def test_breakout_then_immediate_reopen_works(stub_device):

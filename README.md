@@ -54,6 +54,11 @@ The primary GitHub: [https://github.com/LC-Linkous/hackRF_python](https://github
 * [Method Reference](#method-reference)
     * [Receive / Capture](#receive--capture)
     * [Sweep](#sweep)
+    * [Antenna port power](#antenna-port-power)
+    * [Crystal correction (ppm)](#crystal-correction-ppm)
+    * [Hardware trigger](#hardware-trigger)
+    * [Explicit tuning](#explicit-tuning)
+    * [WAV files](#wav-files)
     * [Transmit](#transmit)
     * [Info and Preflight](#info-and-preflight)
     * [Device Management (advanced)](#device-management-advanced)
@@ -229,10 +234,12 @@ hackRF_python/                  repo root (this README, CITATION, etc.)
 │   │       ├── presets.py      band presets (user convenience)
 │   │       ├── sigmf.py        SigMF sidecar write/read
 │   │       ├── transfer_stats.py  overrun/statistics parser (hackrf_transfer -B)
+│   │       ├── wav.py          WAV recordings: write, read, convert
 │   │       ├── cli.py          the `hrf` command-line shell
 │   │       ├── _stream_ctx.py  context manager for live streams
 │   │       ├── _receiver.py    PersistentReceiver (open_receiver)
 │   │       ├── _newlines.py    Windows stdout newline repair
+│   │       ├── _txfeed.py      feeds samples from memory to the transmitter
 │   │       ├── _host.py        typing protocol shared by the mixins
 │   │       ├── py.typed
 │   │       └── _commands/
@@ -253,7 +260,12 @@ hackRF_python/                  repo root (this README, CITATION, etc.)
 │   │   ├── benchmark.py             measure decode/throughput/latency
 │   │   ├── calibrate.py             calibration workflow (Levels 2-3)
 │   │   ├── channel_monitor.py       multi-frequency power meter (one sweep)
-│   │   ├── tx_test_tone.py          the one transmitting example (gated, bounded)
+│   │   ├── sweep_ranges_compare.py  one wide sweep vs several narrow ones
+│   │   ├── triggered_capture.py     start on a hardware trigger
+│   │   ├── crystal_correction.py    measure ppm
+│   │   ├── antenna_power_off.py     no DC on the antenna port
+│   │   ├── tx_test_tone.py          transmits a test tone (gated, bounded)
+│   │   ├── transmit_generated.py    transmits a signal as it is made (gated, bounded)
 │   │   ├── collect_sample_data.py   real sample-data collector (read-only)
 │   │   ├── fm_demod_to_wav.py       capture -> audible WAV (downstream demo)
 │   │   └── sample_data/             committed real recordings + SigMF + README
@@ -279,15 +291,15 @@ Everything the library treats as a "limit" lives in `constants.py`, so there is 
 | LNA (IF) gain | 0–40 dB, 8 dB steps | Snapped **down** to the real device step. A request that snaps to a different value is reported (e.g. `lna=30 → 24`). |
 | VGA (baseband RX) gain | 0–62 dB, 2 dB steps | Snapped down, reported. |
 | TX VGA gain | 0–47 dB, 1 dB steps | Snapped down. A value over the ceiling (default 47) is **rejected** as a likely order-of-magnitude typo. |
-| Front-end amp | ~14 dB, on/off | Boolean only. |
-| Baseband filter BW | discrete MAX2837 set | Auto-derived as ~0.75 × sample rate, snapped to the nearest supported value; explicit values are snapped too. |
+| Front-end amp | ~11 dB, on/off | Boolean only. Older documents say 14, which is the chip's output power in dBm, not its gain. |
+| Baseband filter BW | discrete MAX2837 set | 0.75 × sample rate unless you set it. Always rounded **down** to a supported value, as libhackrf does, so it is never wider than asked for (1.75 MHz is the narrowest). A changed explicit value is reported. |
 
 Gain snapping and other safety notices are printed to **stderr** regardless of the verbose setting. This may be changed as the library is tested and made more stable.
 
 
 ## Operating Modes and the TX Gate
 
-The HackRF is half-duplex, so the library carries an explicit mode: `rx` (default) or `tx`. Receiving, capturing, and sweeping require RX mode; transmitting requires TX mode. Switching to TX is a **deliberate, one-time action** that prints a safety banner. That means it is not something you can do by accident in the middle of a capture call.
+The HackRF is half-duplex, so the library carries an explicit mode: `rx` (default) or `tx`. Receiving and capturing require RX mode, transmitting requires TX mode, and sweeping, which never transmits, works in either. Switching to TX is a **deliberate, one-time action** that prints a safety banner. That means it is not something you can do by accident in the middle of a capture call.
 
 ```python
 h = HackRF()
@@ -517,11 +529,12 @@ rows = h.sweep_collect(430e6, 440e6, num_sweeps=1)
 
 best_freq, best_db = None, -1e9
 for r in rows:
-    db = np.array(r["db"]); i = int(np.argmax(db))
+    db = np.array(r["db"])
+    freqs = r["hz_low"] + (np.arange(len(db)) + 0.5) * (r["hz_high"] - r["hz_low"]) / len(db)
+    db[(freqs < 430e6) | (freqs > 440e6)] = -np.inf    # the sweep returns 430-450
+    i = int(np.argmax(db))
     if db[i] > best_db:
-        best_db = float(db[i])
-        span = r["hz_high"] - r["hz_low"]
-        best_freq = r["hz_low"] + (i + 0.5) * span / len(db)
+        best_freq, best_db = float(freqs[i]), float(db[i])
 
 h.capture(best_freq, 8e6, num_samples=4_000_000, out="peak.iq")
 ```
@@ -537,11 +550,13 @@ h = HackRF()
 h.set_mode("tx")                # prints the safety banner
 h.transmit(433.92e6, 8e6, "signal.iq", txvga=20)
 
-# open-ended repeat with a hard time cap (dead-man), in case the script dies:
+# repeat with a hard time cap:
 h.transmit(433.92e6, 8e6, "beacon.iq", repeat=True, max_duration=30.0)
 ```
 
-`max_duration` stops the child on schedule from within the process. Beneath it sit two more safety tiers: an `atexit` backstop that reaps live handles on normal interpreter exit, and an **OS dead-man** for the deaths `atexit` cannot see — on Linux the child sets `PR_SET_PDEATHSIG` to SIGINT (the clean flush path) so the kernel ends it the moment the parent dies, and on Windows the child runs inside a Job Object with `KILL_ON_JOB_CLOSE`, so even a `kill -9` / TerminateProcess of the parent cannot leave a transmitter on the air (power loss takes the device down with the host anyway). macOS has no equivalent, so there only `max_duration` and the `atexit` backstop apply. The Linux and Windows paths are covered by `tests/test_deadman.py` with a real parent hard-kill.
+Samples from memory go out with [`transmit_array`](#transmit_array), and samples still being made with [`transmit_stream`](#transmit_stream).
+
+`max_duration` stops the child on schedule from within the process, whatever else bounds the transmission: with `duration` too, the shorter one counts. Beneath it sit two more safety tiers: an `atexit` backstop that reaps live handles on normal interpreter exit, and an **OS dead-man** for the deaths `atexit` cannot see — on Linux the child sets `PR_SET_PDEATHSIG` to SIGINT (the clean flush path) so the kernel ends it the moment the parent dies, and on Windows the child runs inside a Job Object with `KILL_ON_JOB_CLOSE`, for every kind of transmit, so even a `kill -9` / TerminateProcess of the parent cannot leave a transmitter on the air (power loss takes the device down with the host anyway). macOS has no equivalent, so there only `max_duration` and the `atexit` backstop apply. The Linux and Windows paths are covered by `tests/test_deadman.py` with a real parent hard-kill.
 
 ### Reading Recordings Back
 
@@ -596,12 +611,17 @@ The `examples/` directory has end-to-end scripts you can run against a board (al
 | `waterfall_realtime.py` | Live spectrum waterfall (needs the `[plotting]` extra). |
 | `waterfall_persistent.py` | Single-frequency FFT waterfall over time, driven by a persistent receiver — the complement to the sweep waterfall (one channel evolving vs. a wide band). Needs the `[plotting]` extra. |
 | `persistent_capture.py` | Gapless back-to-back segments at one frequency from one long-lived receive process — contrast with `capture(segment_secs=...)`, whose files have a short re-open gap. |
+| `triggered_capture.py` | Record on a hardware trigger: one board starts another, or other equipment does. |
+| `crystal_correction.py` | Measure the board's `ppm` with a known carrier, and check the correction. |
+| `antenna_power_off.py` | Make sure the antenna port carries no DC. |
+| `sweep_ranges_compare.py` | Speed and readings of `monitor_frequencies` with and without `split_ranges`, side by side. |
 | `channel_monitor.py` | Live power meter on several frequencies at once via `monitor_frequencies` — one continuous sweep, no plotting extra needed. |
 | `benchmark.py` | Measure decode throughput, sustained-rate drop behavior, and callback latency on your hardware. |
 | `calibrate.py` | Calibration workflow (Levels 2–3): derive an absolute-ish `offset_db` from a known reference and/or a frequency-response curve, saved to `calibration.json`. |
 | `collect_sample_data.py` | Collect real sample datasets into `examples/sample_data/`, with per-capture validation. |
 | `fm_demod_to_wav.py` | Demodulate a captured FM broadcast IQ file to an audible mono WAV — the downstream-processing boundary demo (numpy + stdlib only; never touches the device). |
-| `tx_test_tone.py` | The one transmitting example: a bounded CW test tone behind the TX-mode gate, with `--print-cmd` dry-run. |
+| `tx_test_tone.py` | **Transmits.** A bounded CW test tone behind the TX-mode gate, with `--print-cmd` dry-run. |
+| `transmit_generated.py` | **Transmits.** A signal sent while Python is making it, without a file: bounded, low gain, for a dummy load, with `--print-cmd` dry-run. |
 
 Run any of them through uv so the project environment is used, e.g. `uv run python examples/device_explorer.py`.
 
@@ -613,18 +633,19 @@ The `HackRF` class is composed from mixins. Methods build a `hackrf-tools` comma
 ### Receive / Capture
 
 #### `capture`
-* **Builds:** `hackrf_transfer -r <file|-> -f <hz> -s <sps> -l <lna> -g <vga> -a <0|1> -b <bw> [-p 1] [-n <n>] [-B]`
-* **Signature:** `capture(freq, sample_rate, *, out="capture.iq", num_samples=None, duration=None, lna=16, vga=20, amp=False, bias_tee=False, baseband_bw=None, to_stdout=False, sigmf=True, segment_secs=None, print_cmd=False, buffer_stats=False, strict=False, sigmf_extra=None, sigmf_sha256=None)`
+* **Builds:** `hackrf_transfer -r <file|-> -f <hz> -s <sps> -l <lna> -g <vga> -a <0|1> -b <bw> -p <0|1> [-n <n>] [-B] [-F]`
+* **Signature:** `capture(freq, sample_rate, *, out="capture.iq", num_samples=None, duration=None, lna=16, vga=20, amp=False, bias_tee=False, baseband_bw=None, to_stdout=False, sigmf=True, segment_secs=None, print_cmd=False, buffer_stats=False, strict=False, sigmf_extra=None, sigmf_sha256=None, ppm=0.0, ppm_native=False, explicit_tuning=None, trigger=False, trigger_timeout=30.0, on_armed=None, wav_native=False)`
 * **Consumption mode is chosen by argument:**
     * `num_samples` → bounded, runs to completion (`blocking`)
     * `duration` → timed, stops after N seconds (`timed`)
     * neither → open-ended; returns a controllable process handle (`handle`) you `.stop()`
     * `to_stdout=True` → streams `-r -` and decodes to `complex64` in Python (`stream`)
-    * `segment_secs` → rolling files `out_000.iq`, `out_001.iq`, … (each a whole bounded capture; there is a short re-open gap between segments — they are not gapless)
+    * `segment_secs` → rolling files `out_000.iq`, `out_001.iq`, … (each a whole bounded capture; there is a short re-open gap between segments — they are not gapless). Add `num_samples` or `duration` for a total; without either it runs until stopped
+    * `out="name.wav"` or `wav_native=True` → a WAV file, see [WAV files](#wav-files)
 * **Aliases:** `rx`, `capture_samples`, `capture_seconds`
 * **Notes:** writes a SigMF sidecar by default (`sigmf=True`) for file captures; records snapped gains. Requires RX mode.
     * A `num_samples` file is checked against its size on disk, and a mismatch warns.
-    * `buffer_stats=True` counts overruns into `last_transfer_stats`; `strict=True` (implies it) raises on overruns or a short `num_samples` file, keeping the file and sidecar. `strict` needs a capture that ends by itself.
+    * `buffer_stats=True` counts overruns into `last_transfer_stats`; `strict=True` (implies it) raises on overruns or a short file (`num_samples` or `segment_secs`), keeping the file and sidecar. `strict` needs a capture that ends by itself.
     * The sidecar hash is on by default except for segmented captures, where it would widen the gap between files; `sigmf_sha256=True/False` overrides.
     * Board identity comes from one `hackrf_info` run after the capture (once per segmented run); `sigmf=False` skips it.
 
@@ -648,9 +669,10 @@ The `HackRF` class is composed from mixins. Methods build a `hackrf-tools` comma
 * **Notes:** sequentially captures `num_samples` at each frequency, retuning between them. Makes multi-frequency capture one call. **Not gapless**! Each retune is a fresh `hackrf_transfer` with a short re-open (the binary can't retune mid-stream); pass `on_capture(freq, iq)` to process-and-discard instead of holding every array.
 
 #### `open_receiver`
-* **Signature:** `open_receiver(freq, sample_rate, *, lna=16, vga=20, amp=False, baseband_bw=None, read_samples=131072, buffer_stats=False)`
+* **Signature:** `open_receiver(freq, sample_rate, *, lna=16, vga=20, amp=False, bias_tee=False, baseband_bw=None, read_samples=131072, settle_secs=None, buffer_stats=False, ppm=0.0, ppm_native=False, explicit_tuning=None)`
 * **Returns:** a `PersistentReceiver` (use as a context manager).
 * **Notes:** opens **one long-lived** `hackrf_transfer` you drain in segments, so you pay the ~startup cost **once** instead of per capture — the efficient path for collecting many segments over time. **Fixed-frequency by design** (the binary can't retune mid-stream); for multiple frequencies use `scan_frequencies` or `monitor_frequencies`. The receiver offers `read(n)` (exactly *n* `complex64`), `blocks()` (iterate raw decoded blocks), and `callback(on_block, max_samples=)`. The child is reaped on `__exit__` and registered on the atexit backstop. `read_samples` tunes the stdout read granularity (larger = higher sustained throughput).
+* **Starting early:** the tool starts at the first read, not when the receiver is opened. `settle_secs=0.5` starts it when the `with` block opens and drops the first half second, for example so that an amplifier powered by `bias_tee` is up before your first sample; opening then takes that much longer. `settle_secs=0` only starts it early. Or call `rx.start()` yourself at the moment you choose. `rx.settled_samples` says how many samples were dropped. Once started, keep reading: samples you leave waiting too long are lost.
 * **Stopping from another thread:** `stop()` (or `close()`) may be called while a different thread is inside `read()`, `blocks()` or `callback()`. The pending `read()` returns what it has, `blocks()` and `callback()` end, and `hackrf_transfer` has exited when `stop()` returns. A `read()` started after that raises `HackRFDeviceError`. Reading itself is for one thread at a time.
 
 ```python
@@ -664,26 +686,27 @@ with h.open_receiver(100e6, 8e6) as rx:
 ### Sweep
 
 #### `sweep`
-* **Builds:** `hackrf_sweep -f <lo:hi MHz> -l <lna> -g <vga> -a <0|1> [-w <bin_hz>] [-1] [-N <n>]`
-* **Signature:** `sweep(f_min_hz, f_max_hz, *, bin_width=None, lna=16, vga=20, amp=False, one_shot=False, num_sweeps=None, print_cmd=False)`
+* **Builds:** `hackrf_sweep -f <lo:hi MHz> -l <lna> -g <vga> -a <0|1> -p <0|1> [-w <bin_hz>] [-1] [-N <n>]`
+* **Signature:** `sweep(f_min_hz, f_max_hz, *, bin_width=None, lna=16, vga=20, amp=False, bias_tee=False, one_shot=False, num_sweeps=None, extra_ranges=None, fft_plan=None, wisdom_file=None, pass_timestamps=False, print_cmd=False)`
 * **Returns:** a generator of parsed rows: `{date, time, hz_low, hz_high, bin_width, num_samples, db: [...]}`. `None` for blank/garbled lines (filtered out).
-* **Notes:** band edges are taken in integer MHz; sub-MHz edges are snapped and a warning is printed. A single sweep over a wide band arrives as multiple rows sharing one timestamp. **Real `hackrf_sweep` does not emit segments in frequency order** — it interleaves them (e.g. 88, 98, 93, 103 MHz). To reconstruct a contiguous spectrum, group rows by timestamp and sort segments by `hz_low`; never assume the rows arrive low-to-high.
+* **Notes:** band edges are taken in integer MHz; sub-MHz edges are snapped and a warning is printed. `hackrf_sweep` works in steps of 20 MHz, so the rows can reach past the top edge you asked for (430–440 returns 430–450); drop what you don't want. **Real `hackrf_sweep` does not emit segments in frequency order** — it interleaves them (e.g. 88, 98, 93, 103 MHz). To get contiguous spectra use `sweep_passes()`, or `iter_sweep_passes()` on rows you already have. Don't group rows by timestamp: a pass can span several, and several passes can share one.
+* **Several bands in one run:** `extra_ranges=[(lo, hi), ...]` sweeps more bands and nothing in between, ten in all. They must not overlap, counting that each is extended to a multiple of 20 MHz. `iter_sweep_passes()` on such rows gives one array from the lowest to the highest frequency with NaN in the gaps.
 
 #### `sweep_collect`
 * **Signature:** `sweep_collect(f_min_hz, f_max_hz, num_sweeps=1, **kwargs)`
 * **Returns:** a list (bounded — relies on `-N` terminating the sweep).
 
 #### `monitor_frequencies`
-* **Signature:** `monitor_frequencies(freqs_hz, *, span_hz=2_000_000, duration=None, on_update=None, lna=16, vga=20, amp=False)`
+* **Signature:** `monitor_frequencies(freqs_hz, *, span_hz=2_000_000, duration=None, on_update=None, split_ranges=False, lna=16, vga=20, amp=False, bias_tee=False)`
 * **Returns:** a list of `{freq_hz: power_db}` dicts (one per sweep pass), or `None` if `on_update` is given.
-* **Notes:** watch **power over time** at several frequencies, backed by `hackrf_sweep`'s fast internal retuning. Deliberately separate from `scan_frequencies`: that one returns **IQ samples** (per-frequency captures); this returns **power** (spectrum bins) and never yields IQ. The reported value is the sweep **bin covering the frequency** (max of that bin ±1 for tuning slop), not a segment average — a narrowband carrier reads at its true level. Use it for "is there activity on these channels?" monitoring. `on_update(update)` returning `False` stops it.
+* **Notes:** watch **power over time** at several frequencies, backed by `hackrf_sweep`'s fast internal retuning. Deliberately separate from `scan_frequencies`: that one returns **IQ samples** (per-frequency captures); this returns **power** (spectrum bins) and never yields IQ. The reported value is the sweep **bin covering the frequency** (max of that bin ±1 for tuning slop), not a segment average — a narrowband carrier reads at its true level. Use it for "is there activity on these channels?" monitoring. `on_update(update)` returning `False` stops it. `split_ranges=True` (`hrf monitor --split-ranges`) sweeps only around each frequency instead of everything between the lowest and the highest, which gives many more updates per second if they are far apart; `examples/sweep_ranges_compare.py` measures speed and readings both ways on your board.
 
 #### `sweep_stream`
 * **Signature:** `sweep_stream(f_min_hz, f_max_hz, **kwargs)`
 * **Returns:** a context manager around the sweep generator; reaps `hackrf_sweep` on exit. Use for live/indefinite consumers.
 
 #### `sweep_passes`
-* **Signature:** `sweep_passes(f_min_hz, f_max_hz, *, bin_width=None, lna=16, vga=20, amp=False, num_sweeps=None)`
+* **Signature:** `sweep_passes(f_min_hz, f_max_hz, *, bin_width=None, lna=16, vga=20, amp=False, bias_tee=False, num_sweeps=None)`
 * **Returns:** a generator of whole passes: `{start, stop, bin_width, points, level, date, time, segments, contiguous}`, where `level` is a `float32` array in ascending frequency.
 * **Notes:** `sweep()` with `iter_sweep_passes()` applied. A pass ends when a segment repeats, not when the timestamp changes (real `hackrf_sweep` stamps every row separately). Bins a pass never covered are NaN and `contiguous` is False. Close the generator, or break out of the loop, to stop `hackrf_sweep`.
 
@@ -692,23 +715,159 @@ with h.open_receiver(100e6, 8e6) as rx:
 * **Returns:** the same pass dicts as `sweep_passes`, from rows you already have (from `sweep()`, `sweep_collect()` or `parse_sweep_line()`). Pure; no device.
 
 #### `sweep_to_file`
-* **Builds:** `hackrf_sweep -f <lo:hi> -l -g -a -r <out> [-w] [-1] [-N] [-B|-I]`
-* **Signature:** `sweep_to_file(f_min_hz, f_max_hz, out, *, binary=False, inverse_fft=False, bin_width=None, lna=16, vga=20, amp=False, one_shot=False, num_sweeps=None, print_cmd=False)`
+* **Builds:** `hackrf_sweep -f <lo:hi> -l -g -a -p -r <out> [-w] [-1] [-N] [-B|-I]`
+* **Signature:** `sweep_to_file(f_min_hz, f_max_hz, out, *, binary=False, inverse_fft=False, bin_width=None, lna=16, vga=20, amp=False, bias_tee=False, one_shot=False, num_sweeps=None, fft_plan=None, wisdom_file=None, pass_timestamps=False, print_cmd=False)`
 * **Returns:** the output path.
 * **Notes:** writes sweep output straight to a file. `binary=True` selects raw binary FFT output (`-B`); `inverse_fft=True` selects binary inverse-FFT output (`-I`). With neither, it writes the normal CSV text. The binary formats are **not** parsed by this library (`parse_sweep_line` is text-only) — you own the format on read.
+
+### Antenna port power
+
+`bias_tee=True` puts DC on the antenna connector (3.0 to 3.3 V, 50 mA at most) while the board is running, to power an active antenna or a small amplifier. `capture` and everything built on it, `open_receiver`, the sweep functions, `transmit` and `transmit_cw` take it; on the command line it is `--bias-tee` for `rx`, `sweep`, `monitor`, `scan` and `tx`. It is off unless you ask for it, and `last_params["bias_tee"]` says what the last call asked for.
+
+**Only use it with equipment made for it.** Some antennas are a short circuit for DC.
+
+hackrfpy also says "off" to the board on every call without `bias_tee`. That matters with 2026.01 firmware, which remembers that power was on and applies it again on the next run unless told otherwise. **Other programs may not do this: unplug the board after using `bias_tee` before you connect an antenna that isn't made for DC.** On that firmware `hackrf_sweep` sends the setting just after it starts, so the first sweep after a change may still run with the previous one.
+
+The board switches the power off when the `hackrf_*` tool tells it to go idle, which the tool does as it exits normally. **If the tool is killed instead, the power can stay on:**
+
+* when your Python program is killed outright: on Windows (Task Manager) always, on Linux during a sweep, on macOS during a sweep or a capture to a file;
+* on Windows with hackrf-tools older than 2026.01.1, on every early stop, `close()` and Ctrl-C included: those versions do not handle the Ctrl-Break that hackrfpy stops them with.
+
+hackrfpy warns when it sees this happen. `hrf info` opens and closes the board, which should switch the power off; unplugging it always does.
+
+#### Without a capture: `hackrf_biast`
+
+`hackrf_biast` (hackrf-tools 2024.02.1 and newer) changes antenna power by itself. **For a capture, sweep or transmit use `bias_tee=True` instead**, which switches it off again.
+
+| Call | `hrf` | Tool | What it does |
+|---|---|---|---|
+| `bias_tee_reset()` | `hrf biast --reset` | `-b 0 -R` | Power off, and the board's own rules back to normal. Always safe. |
+| `bias_tee_power(False)` | `hrf biast --power off` | `-b 0` | Power off. Always safe. |
+| `bias_tee_power(True)` | `hrf biast --power on` | `-b 1` | Power on, with a warning. |
+| `bias_tee_rules(rx=, tx=, off=)` | `hrf biast --rx --tx --off` | `-r -t -o` | What the board does by itself whenever it starts to receive, starts to transmit, or goes idle: `"on"`, `"off"` or `"leave"`. |
+
+* **Rules last** until the board is reset or unplugged, whichever program uses it, and a rule `rx="on"` wins over `bias_tee=False` here. They are for software that has no option for antenna power. Rules that can leave the port powered (`"on"`, or `off="leave"`) need `confirm=True` / `--confirm`.
+* **`bias_tee_power(True)` depends on the firmware.** By its source, 2026.01 only remembers the request while the board is idle and applies it at the next receive or transmit. Measure before you rely on it.
+* A board that was just plugged in has the rules `rx="leave"`, `tx="leave"`, `off="off"`.
+* `examples/antenna_power_off.py` makes sure that the port is off.
+
+### Crystal correction (ppm)
+
+Every board's clock is a little off, and tuning and sample rate with it: 10 parts per million (ppm) are 10 kHz at 1 GHz. `ppm=` on `capture` and everything built on it, `open_receiver`, `transmit` and `transmit_cw` (`hrf rx --ppm`, `hrf tx --ppm`) corrects both. **Positive means that the board's clock runs fast**, so that signals show up too low.
+
+```python
+ppm = HackRF.ppm_error(true_hz=441_000_000, seen_hz=440_994_530)   # 12.4
+h.capture(441e6, 8e6, num_samples=8_000_000, ppm=ppm)
+```
+
+`examples/crystal_correction.py` measures it for you, given a steady carrier of known frequency.
+
+* **Two ways, one result.** Normally hackrfpy sends the corrected frequency and rate, which also allows fractions. `ppm_native=True` (`--ppm-native`) passes the number to the tool instead (`hackrf_transfer -C`, whole numbers only), so that the command line is the one of an older setup. The formula and its rounding are the tool's own: for whole numbers the board gets exactly the same settings either way.
+* Sidecars and `last_params` have the true frequency and rate, the ones you asked for, and the correction as `hackrfpy:ppm`.
+* `hackrf_sweep` has no such option and tunes in whole MHz, so sweeps are not corrected.
+
+### Hardware trigger
+
+`trigger=True` on `capture`, `transmit` and `transmit_cw` (`--trigger`) starts on a pulse at the board's trigger input (`hackrf_transfer -H`). Every HackRF sends such a pulse whenever it starts, so one board can start others to within one sample period; other equipment can give it too.
+
+```python
+h.capture(98.1e6, 8e6, duration=0.5, trigger=True, trigger_timeout=60, on_armed=lambda: print("ready"))
+```
+
+* **It gives up.** The tool alone waits for ever; here `HackRFDeviceError` is raised after `trigger_timeout` seconds (30 unless you say otherwise, `None` waits for ever).
+* `on_armed()` is called once the board is waiting, up to a second late because the tool only reports once a second. Start the other board after that.
+* It needs an end: `num_samples`, `duration`, or for `transmit` the end of the file. Times count from the trigger. Not for streams, `open_receiver` or `segment_secs`.
+* `capture()` blocks until it is done, so starting a second board from the same program takes a thread and a second `HackRF(serial=...)`: see `examples/triggered_capture.py`, which also has the wiring. On a HackRF One the trigger pins are inside the case; on a HackRF Pro choose the connectors with `set_p1()` and `set_p2()`.
+* Recordings that must stay in step, not only start together, need a common clock as well (`set_clkout(True)` on one board, `clkin_detected()` on the other).
+
+### Explicit tuning
+
+`explicit_tuning=(if_hz, lo_hz, filter)` on the same methods as `ppm` chooses the mixer frequencies and the image filter instead of leaving them to the firmware (`hackrf_transfer -i -o -m`), for example to move a spur. `filter` is `"low"` (tunes to the difference of the two), `"high"` (their sum) or `"bypass"` (the IF alone). It has to add up to the frequency you ask for, or `HackRFValueError` is raised.
+
+### WAV files
+
+`capture(out="name.wav")` (`hrf rx -o name.wav`) records to an 8-bit stereo WAV file, I on the left and Q on the right, which SDR# and similar programs open directly. The samples are those of an `.iq` file; only the way they are stored differs.
+
+```python
+h.capture(98.1e6, 8e6, num_samples=8_000_000, out="fm.wav")
+
+from hackrfpy import iq_to_wav, wav_to_iq, wav_info, load_iq
+iq_to_wav("fm.iq")                      # an existing recording -> fm.wav
+wav_to_iq("fm.wav", "again.iq")         # and back, e.g. to transmit it
+iq = load_iq("fm.wav")                  # load_iq reads both
+```
+
+* The sidecar is `name.wav.sigmf-meta`, with datatype `cu8` and the length of the header, so that it doesn't replace the one of `name.iq`.
+* hackrfpy records first and converts afterwards. That takes twice the disk space for a moment (checked before the start), and widens the gap between `segment_secs` files. An open-ended recording can't go to a `.wav`: record an `.iq` and convert it.
+* **A WAV file holds at most 4.3 GB**, which is 4.5 minutes at 8 Msps. Longer recordings are refused before they start; `segment_secs` splits them.
+* `transmit()` refuses a WAV file, because `hackrf_transfer` would send the header and the differently stored samples as they are.
+
+#### How `hackrf_transfer -w` behaves
+
+The tool can write WAV files itself. `capture(wav_native=True)` (`hrf rx --wav-native`) uses that, for a setup that relies on it. For the same samples the files are identical, byte for byte, to those above; the difference is in everything around them:
+
+| | `hackrf_transfer -w` / `wav_native=True` | `out="name.wav"` |
+|---|---|---|
+| Name | chosen by the tool: `HackRF_<YYYYMMDD>_<HHMMSS>Z_<kHz>kHz_IQ.wav`, e.g. `HackRF_20261229_170200Z_98100kHz_IQ.wav` | yours |
+| Folder | the current one of the process | yours |
+| Time in the name | when it started, in **local time**, although `Z` stands for UTC | none; the sidecar has UTC |
+| Frequency in the name | whole kHz, cut off. With `ppm=` the corrected frequency, which can be another kHz | none; the sidecar has the one you asked for |
+| Existing file | replaced without a word: two recordings of one frequency within one second get the same name | replaced, like any `out` |
+| Header | empty at first, filled in when the tool ends. If it is killed, sizes and sample rate stay 0 and many programs refuse the file | written complete |
+| Size | not checked. Above 4.3 GB the sizes in the header are wrong; in the Windows builds above 2.1 GB (2.2 minutes at 8 Msps) | checked before the start |
+| Disk space | once | twice, for a moment |
+| Combines with | `num_samples`, `duration`, open-ended | `num_samples`, `duration`, `segment_secs`, `trigger` |
+
+What hackrfpy adds to `wav_native`: the name the tool chose is in `last_params["out"]` (and printed by `hrf`), there is a sidecar, the size limits are checked, and an unfinished header gives a warning. The samples of such a file are not lost: `wav_to_iq()` and `load_iq()` read them, and `wav_info()["complete"]` tells. On Windows prefer `num_samples`: tools before 2026.01.1 can't be stopped cleanly there, so `duration` leaves the header unfinished.
 
 ### Transmit
 
 #### `transmit`
-* **Builds:** `hackrf_transfer -t <file> -f <hz> -s <sps> -x <txvga> -a <0|1> -b <bw> [-p 1] [-R] [-n <n>]`
-* **Signature:** `transmit(freq, sample_rate, source, *, txvga=20, amp=False, bias_tee=False, baseband_bw=None, repeat=False, num_samples=None, duration=None, max_duration=None, print_cmd=False)`
+* **Builds:** `hackrf_transfer -t <file> -f <hz> -s <sps> -x <txvga> -a <0|1> -b <bw> -p <0|1> [-R] [-n <n>] [-F]`
+* **Signature:** `transmit(freq, sample_rate, source, *, txvga=20, amp=False, bias_tee=False, baseband_bw=None, repeat=False, num_samples=None, duration=None, max_duration=None, print_cmd=False, ppm=0.0, ppm_native=False, explicit_tuning=None, trigger=False, trigger_timeout=30.0, on_armed=None)`
 * **Aliases:** `tx`, `transmit_file`
-* **Notes:** **requires TX mode** (the gate). `max_duration` caps even an open-ended `repeat`. Frequency is not policed; the TX VGA ceiling guards against a fat-finger.
+* **Notes:** **requires TX mode** (the gate). `max_duration` is a ceiling on every transmit, however else it is bounded. Frequency is not policed; the TX VGA ceiling guards against a fat-finger.
 
 #### `transmit_cw`
-* **Builds:** `hackrf_transfer -c <amplitude> -f <hz> -s <sps> -x <txvga> -a <0|1> -b <bw> [-p 1]`
-* **Signature:** `transmit_cw(freq, sample_rate, *, amplitude=127, txvga=20, amp=False, bias_tee=False, baseband_bw=None, duration=None, max_duration=None, print_cmd=False)`
+* **Builds:** `hackrf_transfer -c <amplitude> -f <hz> -s <sps> -x <txvga> -a <0|1> -b <bw> -p <0|1> [-F]`
+* **Signature:** `transmit_cw(freq, sample_rate, *, amplitude=127, txvga=20, amp=False, bias_tee=False, baseband_bw=None, duration=None, max_duration=None, print_cmd=False, ppm=0.0, ppm_native=False, explicit_tuning=None, trigger=False, trigger_timeout=30.0, on_armed=None)`
 * **Notes:** constant-wave / signal-source test mode — transmits a fixed signal at `amplitude` (0–127, clamped) instead of a file. **Requires TX mode.** Useful for antenna and range testing. Open-ended unless bounded by `duration`/`max_duration` (the dead-man applies).
+
+#### `transmit_array`
+* **Builds:** `hackrf_transfer -t - -f <hz> -s <sps> -x <txvga> -a <0|1> -b <bw> -p <0|1> [-F] [-B]`, and feeds it
+* **Signature:** `transmit_array(freq, sample_rate, iq, *, txvga=20, amp=False, bias_tee=False, baseband_bw=None, repeat=False, duration=None, print_cmd=False, ppm=0.0, ppm_native=False, explicit_tuning=None)`
+* **Notes:** sends samples from memory, without a file: complex numbers within ±1, or int8 I/Q as an array or bytes. **Requires TX mode.** Once and in full, or with `repeat=True` until `duration`, which is then mandatory. Nothing is added where it repeats, so make it a whole number of cycles.
+
+```python
+import numpy as np
+n = np.arange(2000)
+tone = 0.5 * np.exp(2j * np.pi * 100e3 * n / 2e6)       # 100 kHz: 100 whole cycles
+h.transmit_array(433.92e6, 2e6, tone, txvga=4, repeat=True, duration=2)   # into a dummy load
+```
+
+#### `transmit_stream`
+* **Builds:** the same
+* **Signature:** `transmit_stream(freq, sample_rate, blocks, *, duration, buffer_secs=0.5, txvga=20, amp=False, bias_tee=False, baseband_bw=None, print_cmd=False, ppm=0.0, ppm_native=False, explicit_tuning=None)`
+* **Notes:** sends samples while they are being made. `blocks` is any iterable, such as a generator, of arrays like the above, of any length. **Requires TX mode and a `duration`**; it ends earlier if `blocks` does. `hrf tx -` does this with raw int8 I/Q that another program pipes in.
+    * `blocks` runs in a thread of its own and has to be faster than `sample_rate`. `buffer_secs` is how much is made before the transmission starts and then kept ready: more hides longer pauses, but what is sent is that much older.
+    * If it falls behind, the board sends silence and you get a warning afterwards. `last_transfer_stats["overruns"]` is the number of such gaps, `None` if the tool can't count them (before 2022.09.1).
+    * An exception in `blocks`, or a second without samples, ends the transmission and is raised. However late `blocks` is, the call ends within a few seconds of `duration`.
+    * `examples/transmit_generated.py` sends a sliding tone this way, into a dummy load.
+
+#### How `hackrf_transfer -t -` behaves
+
+This is what the two methods above work around. It matters if you pipe into the tool yourself:
+
+| The tool by itself | With hackrfpy |
+|---|---|
+| Holds four blocks of 256 KiB: 65 ms at 8 Msps, 26 ms at 20. After that the board sends zeros until more arrives, and only `-B` tells. | A buffer you choose, filled before the start; gaps are counted and reported. |
+| After one second without samples it gives up, but then waits for the input again and can hang, with the board still in transmit mode. | Ended, and `HackRFDeviceError` raised. |
+| If the data ends exactly at the end of a block, it takes that for an empty file and stops at once: up to the last four blocks are never sent. | One zero sample is added in that case. |
+| Tools before 2022 never send the block in which the data ends, nor what they still hold. | Zeros are added, so that only those are lost. |
+| **On Windows the input is read as text.** A byte of value 26 ends it, and of the bytes 13, 10 the 13 is lost, which swaps I and Q from there on. Both are ordinary sample values, so real signals break off almost at once. | Samples with a 26, or with a 10 after a 13, are changed by one step of 128 (typically 0.4 to 1 % of the bytes). `last_transfer_stats["samples_adjusted"]` counts them. |
+| `-R` (repeat) can't rewind a pipe. | `repeat=True` sends the samples again. |
+
+Not combinable with `trigger`: write a file with `encode_iq()` and use `transmit(trigger=True)`.
 
 ### Info and Preflight
 
@@ -728,7 +887,7 @@ with h.open_receiver(100e6, 8e6) as rx:
 * **Returns:** the identity dict for one board — the one matching `serial` (substring match), or the first detected board if `serial=None`; `None` if not found. Convenience for "what am I about to talk to?" before a capture/transmit.
 
 #### `preflight`
-* **Signature:** `preflight(capture_path=".")` — alias `doctor`
+* **Signature:** `preflight(capture_path=".", show=True)` — alias `doctor`
 * **Returns:** a report dict (`tools`, `boards`, `mode`, `tool_version`, `features`, `disk_free_bytes`, `problems`) and prints a readable summary. Only the **core** tools (info, transfer, sweep) count as problems when missing; the device-management extras are optional.
 
 #### `features`
@@ -799,9 +958,11 @@ These read and (dangerously) write the device's firmware storage. The write path
 
 | Method | Builds | Guard |
 |---|---|---|
-| `spiflash_read(out, length=None)` | `hackrf_spiflash -r <out> [-l <n>]` | — (read is safe) |
+| `spiflash_read(out, length=None, *, address=0)` | `hackrf_spiflash -r <out> [-a <n>] [-l <n>]` | — (read is safe) |
 | `spiflash_reset()` | `hackrf_spiflash -R` | — |
-| `spiflash_write(firmware, confirm=False)` | `hackrf_spiflash -w <firmware>` | **`confirm=True` required** (can BRICK) |
+| `spiflash_status()` | `hackrf_spiflash -s -v` | — (returns the bits by name) |
+| `spiflash_clear_status(confirm=False)` | `hackrf_spiflash -c` | **`confirm=True` required** (takes write protection off) |
+| `spiflash_write(firmware, *, confirm=False, address=0, reset=False, skip_compatibility_check=False)` | `hackrf_spiflash -w <firmware> [-a <n>] [-i] [-R]` | **`confirm=True` required** (can BRICK; skipping the check makes it likely with a wrong image) |
 | `cpldjtag(firmware, confirm=False)` | `hackrf_cpldjtag -x <firmware>` | **`confirm=True` required** (can BRICK) |
 
 ```python
@@ -817,7 +978,8 @@ The `confirm=True` requirement exists because flashing firmware is the single mo
 |---|---|
 | `decode_iq(raw)` | bytes of interleaved int8 → normalized `complex64`. Drops a dangling odd byte rather than crashing. |
 | `encode_iq(iq)` | `complex64` → interleaved int8 bytes, the exact inverse of `decode_iq`: decoding then encoding gives back the same bytes. Clips to the int8 range. Module-level, and also `HackRF.encode_iq`. Use it to write samples back out, e.g. as a `-t` transmit source. |
-| `load_iq(path, count=None, offset_samples=0)` | file → `complex64`; the file twin of `decode_iq`, with bounded/offset reads. Module-level, no device needed. |
+| `iq_to_wav(src, dst=None, *, sample_rate=None)` / `wav_to_iq(src, dst=None)` / `wav_info(path)` | convert a recording to an 8-bit stereo WAV file and back, sidecar included, and read a WAV file's header. See [WAV files](#wav-files). |
+| `load_iq(path, count=None, offset_samples=0)` | file → `complex64`; the file twin of `decode_iq`, with bounded/offset reads. Also reads 8-bit stereo `.wav` recordings. Module-level, no device needed. |
 | `write_sigmf_meta(...)` / `read_sigmf_meta(path)` | write/read the `.sigmf-meta` sidecar. The reader accepts the `.iq` or `.sigmf-meta` path. |
 | `parse_transfer_stats(stderr_text)` | `hackrf_transfer` stderr → dict of overruns, per-second rows, end-of-run totals, stalls. Module-level. |
 | `parse_info(text)` (staticmethod) | `hackrf_info` text → dict. |
@@ -851,17 +1013,18 @@ The key property: the **same physical signal reads the same `relative_power_db` 
 
 ## Device Capability Coverage
 
-Great Scott Gadgets ships nine `hackrf-tools` binaries (eight before 2024.02.1). This library wraps all of them except `hackrf_biast`; see [Not wrapped](#not-wrapped). The average device user doesn't need them all.
+Great Scott Gadgets ships nine `hackrf-tools` binaries (eight before 2024.02.1). This library wraps all of them; a few options are [left out on purpose](#not-wrapped). The average device user doesn't need them all.
 
 | Binary | Wrapped by | Coverage |
 |---|---|---|
 | `hackrf_info` | `info`, `get_info`, `detect`, `identify`, `from_device` | Full — parsed + raw, plus autodetect/identify. |
-| `hackrf_transfer` (RX) | `capture`, `capture_array`, `capture_stream`, `rx`, … | Full. |
-| `hackrf_transfer` (TX) | `transmit`, `tx`, `transmit_file`, `transmit_cw` | Full, including CW signal-source mode (`-c`). |
+| `hackrf_transfer` (RX) | `capture`, `capture_array`, `capture_stream`, `rx`, … | All but `-S`, see [Not wrapped](#not-wrapped). |
+| `hackrf_transfer` (TX) | `transmit`, `tx`, `transmit_file`, `transmit_array`, `transmit_stream`, `transmit_cw` | Full. Includes CW signal-source mode (`-c`). |
 | `hackrf_sweep` | `sweep`, `sweep_collect`, `sweep_stream`, `sweep_passes`, `monitor_frequencies`, `sweep_to_file` | Full — text generator plus binary/inverse-FFT file output (`-B`/`-I`). |
-| `hackrf_clock` | `clock(*args)` | Passthrough — any `hackrf_clock` argument. |
+| `hackrf_clock` | `clkin_detected`, `set_clkout`, `set_p1`, `set_p2`, `clock(*args)` | Full — `clock` passes any argument through, for the clock registers. |
+| `hackrf_biast` | `bias_tee_reset`, `bias_tee_power`, `bias_tee_rules` | Full. |
 | `hackrf_operacake` | `operacake(*args)`, `operacake_list` | Passthrough — any Opera Cake argument. |
-| `hackrf_spiflash` | `spiflash_read`, `spiflash_write`, `spiflash_reset` | Read / write / reset; write is brick-guarded. |
+| `hackrf_spiflash` | `spiflash_read`, `spiflash_write`, `spiflash_reset`, `spiflash_status`, `spiflash_clear_status` | Full; writing and clearing are guarded. |
 | `hackrf_cpldjtag` | `cpldjtag` | Wrapped; brick-guarded. |
 | `hackrf_debug` | `debug(*args)` | Passthrough — any register/debug argument. |
 
@@ -886,11 +1049,8 @@ The handful of flags that don't fit the main capture/sweep paths each have a ded
 
 ### Not wrapped
 
-* `hackrf_biast` (added in 2024.02.1) — sets when the board's bias tee turns on by default. To power the antenna port for one capture, scan or transmit, use `bias_tee=True` or `hrf ... --bias-tee`.
-* `hackrf_transfer -H` (hardware sync / wait-for-trigger) — a multi-device synchronization feature outside the single-device model here.
-* The exact flag set of `clock`/`operacake`/`debug` is version-dependent; the library forwards whatever you pass but doesn't validate it against your tools version.
-
-If you need `-H` before it's wrapped, drop to the internal runner ( `h._run(["transfer", "-t", "f.iq", "-H", ...], mode="handle", kind="tx")`) accepting that you're then responsible for the invocation. Wrapping it properly (a typed parameter + a construction test) has not been added to this library yet.
+* `hackrf_transfer -S` (its own receive buffer) — not in the Windows builds, and with `-n` the tool never ends. Streams here keep reading by themselves.
+* The exact option set of `clock`/`operacake`/`debug` is version-dependent; the library forwards whatever you pass but doesn't validate it against your tools version.
 
 
 ## CLI Reference
@@ -901,6 +1061,7 @@ The `hrf` entry point (installed by `pip`/`uv`) is a thin shell over the API.
 hrf --help
 hrf info                          # device + firmware info
 hrf detect                        # autodetect + identify connected HackRF(s)
+hrf detect --json                 # for other programs; also info and doctor
 hrf doctor                        # environment preflight
 hrf mode [rx|tx]                  # get or set the persisted mode
 hrf presets                       # list band presets
@@ -913,11 +1074,17 @@ hrf rx -f 433.92M -n 2000000 --strict                 # fail if any were lost
 hrf rx -f 433.92M -n 2000000 --meta core:description="roof antenna"
 hrf rx -f 433.92M -s 8M -o long.iq                    # no -n/-d: records until Ctrl-C
 hrf rx -f 98.1M -s 2M -o - | my_demod                 # raw int8 I/Q on stdout, for piping
+hrf rx -f 433.92M -n 2000000 --ppm 12.4               # correct for the board's crystal
+hrf rx -f 433.92M -n 2000000 --trigger                # start on a hardware trigger
+hrf rx -f 98.1M -s 2M -d 10 -o fm.wav                 # a WAV file, e.g. for SDR#
+hrf rx -f 98.1M -s 2M -n 20000000 --wav-native        # named and written by the tool (-w)
+hrf wav fm.iq                     # convert a recording to fm.wav; hrf wav fm.wav x.iq: back
 
 # sweep (CSV to stdout, or to a file; -B / -I binary passthrough need -o)
 hrf sweep --f-min 88M --f-max 108M
 hrf sweep --f-min 88M --f-max 108M -o fm.csv
 hrf sweep --f-min 88M --f-max 108M -o fm.bin -B
+hrf sweep --f-min 1.2G --f-max 1.7G --bias-tee        # powered antenna or LNA
 
 # power monitoring and multi-frequency scanning
 hrf monitor 98.1M 103.7M -d 10    # power over time via one sweep
@@ -929,6 +1096,7 @@ hrf scan 1.575G --bias-tee --bw 1.75M                 # powered antenna, narrow 
 hrf mode tx
 hrf tx signal.iq -f 433.92M -s 8M -x 20
 hrf tx signal.iq -f 433.92M -s 8M -R --max-duration 30   # repeat needs a time cap
+my_modulator | hrf tx - -f 433.92M -s 2M -d 10   # raw int8 I/Q piped in; needs a time cap
 hrf tx --cw -f 433.92M -s 2M -d 2 # bounded CW test tone; -d is mandatory
 
 # device management (options after hrf's own go to the hackrf_* tool unchanged)

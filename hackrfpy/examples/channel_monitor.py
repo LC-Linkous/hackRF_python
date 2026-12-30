@@ -45,6 +45,9 @@ def main():
                         "like 433.92M). Default: 98M, 433.92M, 915M")
     p.add_argument("--span", default="2M",
                    help="sweep margin around min/max watched freq (default 2M)")
+    p.add_argument("--split-ranges", action="store_true",
+                   help="sweep only around each frequency, not in between "
+                        "(sweep_ranges_compare.py shows the difference)")
     p.add_argument("--duration", type=float, default=None,
                    help="seconds to run (default: until Ctrl-C)")
     p.add_argument("--lna", type=int, default=16)
@@ -88,6 +91,7 @@ def main():
     try:
         h.monitor_frequencies(freqs, span_hz=parse_freq(args.span),
                               duration=args.duration, on_update=on_update,
+                              split_ranges=args.split_ranges,
                               lna=args.lna, vga=args.vga)
     except KeyboardInterrupt:
         pass

@@ -123,6 +123,8 @@ h.transmit(433.92e6, 8e6, "signal.iq", txvga=20)
 
 A bounded constant-wave test tone is available without a source file: `h.transmit_cw(433.92e6, 2e6, duration=2)`, or `hrf tx --cw -f 433.92M -s 2M -d 2` from the CLI (the duration is mandatory there — an unbounded carrier is exactly the risk the gates exist to prevent). Behind the mode gate sit an `atexit` backstop and, on Windows and Linux, an OS dead-man, so even a hard-killed script cannot leave a transmitter on the air. macOS has only the `atexit` backstop, which a hard kill bypasses.
 
+Samples don't need a file: `h.transmit_array(freq, rate, iq)` sends them from memory, and `h.transmit_stream(freq, rate, blocks, duration=10)` while they are being made.
+
 **Transmitting is regulated.** You are responsible for operating within the law and within your equipment's limits.
 
 ## Thread safety
@@ -150,6 +152,10 @@ The [main GitHub repository](https://github.com/LC-Linkous/hackRF_python) provid
 - `persistent_capture.py` — gapless back-to-back segments at one frequency from a single long-lived receive process (contrast with `capture(segment_secs=...)`, whose files have a short re-open gap between them)
 - `power_meter.py` — live dBFS power meter at one frequency via the callback API
 - `scan_then_capture.py` — sweep a band, find the strongest bin, then capture there
+- `triggered_capture.py` — record on a hardware trigger: one board starts another, or other equipment does
+- `crystal_correction.py` — measure the board's `ppm` with a known carrier, and check the correction
+- `antenna_power_off.py` — make sure the antenna port carries no DC
+- `sweep_ranges_compare.py` — speed and readings of `monitor_frequencies` with and without `split_ranges`, side by side
 - `channel_monitor.py` — live power meter on several frequencies at once via `monitor_frequencies` (one continuous sweep, no plotting extra needed)
 
 **Sweep and plotting**
@@ -171,7 +177,8 @@ The [main GitHub repository](https://github.com/LC-Linkous/hackRF_python) provid
 
 **Transmit**
 
-- `tx_test_tone.py` — the one transmitting example: a bounded CW test tone behind the TX-mode gate, with `--print-cmd` dry-run
+- `tx_test_tone.py` — **transmits**: a bounded CW test tone behind the TX-mode gate, with `--print-cmd` dry-run
+- `transmit_generated.py` — **transmits**: a signal sent while Python is making it, without a file (bounded, low gain, for a dummy load)
 
 > The two waterfall examples require the optional plotting dependencies:
 > `pip install "hackrfpy[plotting]"`

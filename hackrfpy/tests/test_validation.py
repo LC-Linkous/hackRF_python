@@ -62,3 +62,21 @@ def test_mode_switch_allows_tx(capsys):
     out = capsys.readouterr().out
     assert "TX MODE ARMED" in out
     h.require_mode(C.MODE_TX)                 # no raise now
+
+
+@pytest.mark.parametrize("rate, bw", [
+    (2e6, 1.75e6), (3e6, 1.75e6), (4e6, 2.5e6), (8e6, 6e6), (10e6, 7e6),
+    (12.5e6, 9e6), (15e6, 10e6), (16e6, 12e6), (20e6, 15e6)])
+def test_auto_filter_rounds_down_like_libhackrf(rate, bw):
+    # hackrf_compute_baseband_filter_bw(0.75 * rate)
+    assert HackRF()._auto_baseband(rate) == bw
+
+
+def test_a_filter_is_never_wider_than_asked_for(caplog):
+    h = HackRF()
+    assert h._auto_baseband(20e6, 11.9e6) == 10e6
+    assert "11.9 -> 10 MHz" in caplog.text
+    caplog.clear()
+    assert h._auto_baseband(20e6, 12e6) == 12e6 and caplog.text == ""
+    assert h._auto_baseband(20e6, 20) == 1.75e6         # MHz typed for Hz
+    assert "1.75 MHz" in caplog.text

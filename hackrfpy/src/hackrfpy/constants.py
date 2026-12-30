@@ -42,8 +42,10 @@ LNA_GAIN = (0, 40, 8)            # IF gain  (MAX2837)
 VGA_GAIN = (0, 62, 2)            # baseband RX gain
 TXVGA_GAIN = (0, 47, 1)          # TX IF gain
 
-# Front-end amplifier is a fixed ~14 dB block, on/off only.
-AMP_DB = 14
+# Front-end amplifier: on/off only, about 11 dB (less at higher frequencies).
+# Older documents say 14, which was a mix-up with the chip's 14 dBm output
+# power; see "Setting Gain Controls" in the HackRF documentation.
+AMP_DB = 11
 
 # ---- recommended starting gains for a receive capture ----------------------
 # The API defaults (lna=16, vga=20 on capture()/open_receiver()/sweep()) are
@@ -60,11 +62,12 @@ RECOMMENDED_VGA = 28             # dB, on the VGA_GAIN steps
 # ---- TX safety ceilings (default at true device max so an order-of-magnitude
 #      typo rejects; tighten these for a specific bench) ----------------------
 TX_VGA_CEILING_DB = TXVGA_GAIN[1]    # 47; lower this to cap output on a bench
-TX_AMP_ALLOWED = True                # set False to forbid the 14 dB amp on TX
+TX_AMP_ALLOWED = True                # set False to forbid the 11 dB amp on TX
 
 # ---- discrete baseband filter bandwidths (Hz), MAX2837 supported set --------
-# hackrf_transfer auto-selects one if unset; we replicate a sensible default
-# (~0.75 x sample_rate, snapped to nearest supported) and snap explicit values.
+# Always rounded DOWN, as libhackrf does (hackrf_compute_baseband_filter_bw), so
+# that a filter is never wider than asked for. Unset means 0.75 x sample_rate,
+# which is libhackrf's default too.
 BASEBAND_FILTER_BW_HZ = (
     1_750_000, 2_500_000, 3_500_000, 5_000_000, 5_500_000, 6_000_000,
     7_000_000, 8_000_000, 9_000_000, 10_000_000, 12_000_000, 14_000_000,
@@ -82,6 +85,19 @@ IQ_DTYPE = "int8"
 DEFAULT_DISK_HEADROOM = 0.95     # refuse if capture would exceed 95% of free
 DEFAULT_SEGMENT_SECONDS = None   # None = single file; set for rolling segments
 
+# ---- hackrf_sweep -----------------------------------------------------------
+SWEEP_STEP_MHZ = 20              # every range is extended to a multiple of this
+SWEEP_MAX_RANGES = 10            # MAX_SWEEP_RANGES in hackrf.h
+
+# ---- crystal correction and triggering --------------------------------------
+PPM_MAX = 1000                   # more than any crystal: a frequency typed as ppm
+TRIGGER_TIMEOUT = 30.0           # seconds; hackrf_transfer itself waits for ever
+
+# ---- HackRF Pro connectors (hackrf_clock -1 / -2) ----------------------------
+P1_SIGNALS = ("clkin", "trigger_in", "trigger_out", "p22_clkin", "pps_out",
+              "aux_clk1", "aux_clk2", "off")
+P2_SIGNALS = ("clkout", "trigger_in", "trigger_out")
+
 # ---- external binaries ------------------------------------------------------
 # Resolved via shutil.which by default; override the directory in config for
 # Windows installs where hackrf-tools aren't on PATH.
@@ -94,13 +110,14 @@ TOOLS = {
     "operacake": "hackrf_operacake",
     "cpldjtag": "hackrf_cpldjtag",
     "debug": "hackrf_debug",
+    "biast": "hackrf_biast",         # since 2024.02.1
 }
 
 # Tools that accept `-d <serial>` for multi-board selection. hackrf_info
 # always lists every board, so it is excluded; HackRF(serial=...) injects -d
 # for the rest.
 TOOLS_WITH_SERIAL = ("transfer", "sweep", "clock", "spiflash",
-                     "operacake", "debug", "cpldjtag")
+                     "operacake", "debug", "cpldjtag", "biast")
 
 # The minimum set required for the common capture/sweep workflow. doctor()
 # treats only these as hard problems when missing; the rest are optional

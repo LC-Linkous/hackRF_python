@@ -19,6 +19,7 @@
 
 import os
 import stat
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -376,7 +377,8 @@ def test_tx_cw_print_cmd(cli_env, capsys):
     out = capsys.readouterr().out
     assert "hackrf_transfer" in out
     assert "-f 433920000" in out
-    assert "-t -" not in out or True     # source form varies; cmd printed
+    argv = out.split()
+    assert argv[argv.index("-c") + 1] == "64" and "-t" not in argv
 
 
 def test_tx_cw_requires_duration(cli_env):
@@ -837,3 +839,94 @@ def test_terminal_ctrl_c_never_reaches_a_firmware_write(cli_env, tmp_path):
     out, err = p.communicate(timeout=20)
     assert log.read_text().split() == ["started", "finished"]
     assert p.returncode == 0 and "still writing firmware" in err + out
+
+
+# =====================================================================
+# December 2026 audit
+# =====================================================================
+def _hrf(args, tools, tmp_path, **k):
+    # the real entry point, as its own process
+    env = {**os.environ, "HACKRFPY_TOOLS_DIR": str(tools),
+           "XDG_CONFIG_HOME": str(tmp_path / "config")}
+    return subprocess.run([sys.executable, "-m", "hackrfpy.cli", *args], env=env,
+                          capture_output=True, text=True, timeout=60, **k)
+
+
+@pytest.mark.parametrize("args", [
+    ["rx", "-f", "abc", "-n", "10"], ["monitor", "abc"],
+    ["rx", "-f", "nan", "-n", "10"],
+    ["rx", "-f", "100M", "-n", "10", "-o", "no/such/folder/x.iq"],
+])
+def test_mistakes_give_an_error_not_a_traceback(stub_device, tmp_path, args):
+    h = stub_device(transfer={}, sweep={})
+    r = _hrf(args, h.tools_dir, tmp_path, cwd=tmp_path)
+    assert r.returncode in (2, 5) and r.stderr.startswith("error: "), r.stderr
+    assert "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("args", [["-n", "1000"], ["-d", "20"], []])
+def test_rx_fails_when_the_tool_does(stub_device, tmp_path, args):
+    h = stub_device(transfer=dict(exit_code=1, stderr_lines=[
+        "hackrf_open() failed: HackRF not found (-5)"]))
+    r = _hrf(["rx", "-f", "100M", "-o", "a.iq", *args], h.tools_dir, tmp_path, cwd=tmp_path)
+    assert r.returncode == 4 and "HackRF not found" in r.stderr
+    assert not (tmp_path / "a.sigmf-meta").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell pipe")
+def test_sweep_into_head(stub_device, tmp_path):
+    row = "2026-06-10, 12:00:00.0, 88000000, 93000000, 1000000.00, 20, " + ", ".join(["-70.0"] * 5)
+    h = stub_device(sweep=dict(stdout_lines=[row] * 5000))
+    p = subprocess.run(f"{sys.executable} -m hackrfpy.cli --tools-dir {h.tools_dir} sweep "
+                       "--f-min 88M --f-max 93M | head -1", shell=True, text=True,
+                       capture_output=True, timeout=60)
+    assert p.stdout.count("\n") == 1 and p.stderr == ""
+
+
+def test_sweep_to_dash_is_stdout(cli_env, capsys):
+    _run_cli(["sweep", "--f-min", "88M", "--f-max", "89M", "-o", "-"])
+    assert capsys.readouterr().out.count("\n") == 2
+    with pytest.raises(HackRFValueError, match="-o"):
+        _run_cli(["sweep", "--f-min", "88M", "--f-max", "89M", "-B", "-o", "-"])
+
+
+def test_explicit_rate_wins_over_the_preset(cli_env, capsys):
+    for args, rate in ((["--preset", "ism-433"], "2000000"),
+                       (["--preset", "ism-433", "-s", "4M"], "4000000"),
+                       (["-f", "100M"], "8000000")):
+        _run_cli(["rx", *args, "-n", "10", "--print-cmd"])
+        argv = capsys.readouterr().out.split()
+        assert argv[argv.index("-s") + 1] == rate
+
+
+@pytest.mark.parametrize("text", ['mode = "sideways"\n', "mode\n", "mode = \n", "model = tx\n"])
+def test_damaged_mode_file_means_rx(cli_env, text):
+    path = cli._state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    assert cli.read_mode() == "rx"
+    _run_cli(["mode", "tx"])
+    assert cli.read_mode() == "tx"
+
+
+def test_mistakes_in_the_presets_file(cli_env):
+    from hackrfpy import presets
+    path = presets._config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    def load(text):
+        with open(path, "w") as f:
+            f.write(text)
+        return presets.load_presets()
+    assert load('[presets.x]\ncenter = "433.92M"\n')["x"]["center"] == 433_920_000
+    for bad in ("[presets", "[presets]\nx = 433\n", '[presets.x]\ncenter = "here"\n'):
+        with pytest.raises(HackRFValueError, match="presets.toml"):
+            load(bad)
+
+
+def test_cw_refuses_options_it_would_ignore(cli_env):
+    cli.write_mode("tx")
+    for extra in (["-R"], ["-n", "10"]):
+        with pytest.raises(HackRFValueError, match="source file"):
+            _run_cli(["tx", "--cw", "-f", "433.92M", "-d", "1", *extra])

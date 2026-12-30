@@ -74,8 +74,8 @@ class InfoMixin(HostOps):
             # (stderr empty). Raising on the exit code threw all of that
             # away -- tools_version came back None and problem was blank.
             # Parse whatever it printed; the exit code is not the signal here.
-            out, _, _ = self._run(["info"], mode="blocking", text=True,
-                                  check=False)
+            out, err, _ = self._run(["info"], mode="blocking", text=True,
+                                    check=False)
         except HackRFDeviceError as e:
             # hackrf_info couldn't run at all (binary missing). Surface it as a
             # problem rather than raising, so detect() is always safe to call.
@@ -109,13 +109,15 @@ class InfoMixin(HostOps):
                 "firmware": fw or None,
                 "is_hackrf": is_hackrf,
                 "firmware_stale": stale,
+                "hardware_revision": b.get("hardware_revision"),
+                "opera_cakes": b.get("opera_cakes", []),
+                "self_test_failures": b.get("self_test", []),
             })
 
         # ready = at least one confirmed HackRF present
         result["ready"] = any(bd["is_hackrf"] for bd in result["boards"])
         if result["found"] and not result["ready"]:
-            result["problem"] = ("a USB device was enumerated but did not "
-                                 "identify as a HackRF")
+            result["problem"] = self._open_failure(err)
         elif not result["found"]:
             # prefer the tool's own words when it stated a reason
             stated = next((ln.strip() for ln in out.splitlines()
@@ -124,6 +126,17 @@ class InfoMixin(HostOps):
                                  else "no HackRF board detected "
                                       "(check USB / drivers)")
         return result
+
+    @staticmethod
+    def _open_failure(stderr: str) -> str:
+        # hackrf_info lists a board it cannot open, says why on stderr, and
+        # still exits 0
+        why = next((ln.strip() for ln in stderr.splitlines()
+                    if "hackrf_open() failed" in ln), None)
+        if why is None:
+            return "a USB device was enumerated but did not identify as a HackRF"
+        return (f"the board could not be opened: another program is using it, "
+                f"or access to it is not permitted ({why})")
 
     def identify(self, serial: str | None = None) -> dict[str, Any] | None:
         """Return one board's identity dict (by serial, or the first found)."""
@@ -162,9 +175,27 @@ class InfoMixin(HostOps):
         current: dict[str, Any] | None = None
         last_target: dict[str, Any] | None = None   # dict the last key was written to
         last_key: str | None = None                 # last key, for continuation lines
+        in_selftest = False
         for raw in text.splitlines():
             line = raw.strip()
             if not line:
+                continue
+            # A failed self-test is a heading and then lines in any form, up to
+            # the remark about the USB bus. Nothing is printed if it passed.
+            if current is not None and line.lower().startswith("self-test fail"):
+                in_selftest = True
+                current["self_test"] = []
+                continue
+            if in_selftest and current is not None:
+                if not line.startswith(("Found HackRF", "Index:", "This device is",
+                                        "There is ", "There are ")):
+                    current["self_test"].append(line)
+                    continue
+                in_selftest = False
+            # one line per board, up to eight: a plain key would keep the last
+            cake = re.match(r"Opera ?Cake found, address: *(\w+)", line, re.I)
+            if cake and current is not None:
+                current.setdefault("opera_cakes", []).append(int(cake[1], 0))
                 continue
             if line.lower().startswith("found hackrf"):
                 current = {}

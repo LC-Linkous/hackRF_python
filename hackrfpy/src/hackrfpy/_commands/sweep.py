@@ -15,45 +15,17 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Generator, Iterable
+from typing import Any, Callable, Generator, Iterable, Sequence
 
 import numpy as np
 
 from .. import constants as C
 from .._host import HostOps
-from ..exceptions import HackRFValueError
+from ..exceptions import HackRFDeviceError, HackRFValueError
 
 
 class SweepMixin(HostOps):
-    def sweep(self, f_min_hz: float, f_max_hz: float, *,
-              bin_width: float | None = None, lna: int = 16, vga: int = 20,
-              amp: bool = False, one_shot: bool = False,
-              num_sweeps: int | None = None,
-              print_cmd: bool = False
-              ) -> Generator[dict[str, Any], None, None] | None:
-        """Stream a spectrum sweep as parsed dict rows (generator).
-
-        Rows carry date, time, hz_low, hz_high, bin_width, num_samples and db
-        (a list per bin). Segments arrive OUT of frequency order. Edges snap
-        outward to integer MHz (floor low, ceil high) so the swept range always
-        contains the requested band.
-        """
-        # GENERATOR yielding parsed rows (dicts). Validate the band edges with
-        # the same hard-range logic, snap gains. hackrf_sweep takes the range
-        # in MHz as f_min:f_max.
-        f_min_hz = self._check_hard_range("f_min", f_min_hz,
-                                          C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
-        f_max_hz = self._check_hard_range("f_max", f_max_hz,
-                                          C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
-        if f_min_hz >= f_max_hz:
-            from ..exceptions import HackRFValueError
-            raise HackRFValueError("f_min must be < f_max")
-        lna = self._snap_gain("lna_gain", lna, C.LNA_GAIN)
-        vga = self._snap_gain("vga_gain", vga, C.VGA_GAIN)
-        self._record_params(f_min=f_min_hz, f_max=f_max_hz, lna=lna, vga=vga,
-                            amp=amp, bin_width=bin_width, mode="rx")
-        self.print_message(f"[*] mode: {self.mode}")
-
+    def _sweep_edges(self, f_min_hz: float, f_max_hz: float) -> tuple[int, int]:
         lo = int(f_min_hz // 1_000_000)
         hi = -int(-f_max_hz // 1_000_000)      # ceil: never truncate the top
         # hackrf_sweep takes integer MHz edges, so sub-MHz precision is lost.
@@ -68,14 +40,146 @@ class SweepMixin(HostOps):
                 f"{f_min_hz/1e6:g}:{f_max_hz/1e6:g} -> {lo}:{hi} MHz "
                 f"(hackrf_sweep takes integer MHz; requested band fully "
                 f"covered)")
-        argv = ["sweep", "-f", f"{lo}:{hi}", "-l", lna, "-g", vga,
-                "-a", 1 if amp else 0]
+        return lo, hi
+
+    def _sweep_options(self, fft_plan: str | None, wisdom_file: str | None,
+                       pass_timestamps: bool, print_cmd: bool) -> list[str]:
+        plans = ("estimate", "measure", "patient", "exhaustive")
+        if fft_plan is not None and fft_plan not in plans:
+            raise HackRFValueError(f"fft_plan must be one of {plans}, "
+                                   f"got {fft_plan!r}")
+        argv = []
+        # Ask first: before 2024 -n was the number of samples per frequency, so
+        # it would swallow the option after it.
+        for name, wanted, args, usage in (
+                ("fft_plan", fft_plan, ["-P", str(fft_plan)], "[-P "),
+                ("wisdom_file", wisdom_file, ["-W", str(wisdom_file)], "[-W "),
+                ("pass_timestamps", pass_timestamps, ["-n"], "[-n] ")):
+            if wanted:
+                if not print_cmd and usage not in self._tool_help("sweep"):
+                    raise HackRFDeviceError(
+                        f"this hackrf_sweep has no option for {name}; it needs "
+                        f"hackrf-tools 2024.02.1 or newer")
+                argv += args
+        return argv
+
+    @staticmethod
+    def _swept_to(lo_mhz: int, hi_mhz: int) -> int:
+        # hackrf_sweep extends a range to whole tuning steps
+        return lo_mhz - C.SWEEP_STEP_MHZ * ((lo_mhz - hi_mhz) // C.SWEEP_STEP_MHZ)
+
+    @classmethod
+    def _ranges_around(cls, freqs_hz: Iterable[float],
+                       span_hz: float) -> list[tuple[int, int]]:
+        # The ranges, in MHz, that cover freq +/- span for each frequency and
+        # leave out what lies between them: disjoint, ascending, and no more
+        # than hackrf_sweep takes.
+        def join(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+            out: list[tuple[int, int]] = []
+            for a, b in ranges:
+                if out and a < cls._swept_to(*out[-1]):
+                    out[-1] = (out[-1][0], max(out[-1][1], b))
+                else:
+                    out.append((a, b))
+            return out
+
+        each = []
+        for f in sorted(freqs_hz):
+            lo = max(f - span_hz, min(C.FREQ_MIN_HZ, f))
+            hi = min(f + span_hz, max(C.FREQ_MAX_HZ, f))
+            a, b = int(lo // 1_000_000), -int(-hi // 1_000_000)
+            each.append((a, max(b, a + 1)))         # span 0 on a whole MHz
+        out = join(each)
+        while len(out) > C.SWEEP_MAX_RANGES:        # close the smallest gap
+            i = min(range(len(out) - 1), key=lambda n: out[n + 1][0] - out[n][1])
+            out = join([*out[:i], (out[i][0], out[i + 1][1]), *out[i + 2:]])
+        return out
+
+    def sweep(self, f_min_hz: float, f_max_hz: float, *,
+              bin_width: float | None = None, lna: int = 16, vga: int = 20,
+              amp: bool = False, bias_tee: bool = False,
+              one_shot: bool = False,
+              num_sweeps: int | None = None,
+              extra_ranges: Sequence[tuple[float, float]] | None = None,
+              fft_plan: str | None = None, wisdom_file: str | None = None,
+              pass_timestamps: bool = False,
+              print_cmd: bool = False
+              ) -> Generator[dict[str, Any], None, None] | None:
+        """Stream a spectrum sweep as parsed dict rows (generator).
+
+        Rows carry date, time, hz_low, hz_high, bin_width, num_samples and db
+        (a list per bin). Segments arrive OUT of frequency order. Edges snap
+        outward to integer MHz (floor low, ceil high) so the swept range always
+        contains the requested band.
+
+        extra_ranges=[(f_min, f_max), ...] sweeps more bands in the same run,
+        ten in all, and nothing in between. They must not overlap, counting
+        that hackrf_sweep extends each to a multiple of 20 MHz.
+
+        For hackrf-tools since 2024: fft_plan is how long FFTW looks for a fast
+        transform at the start ("estimate", "measure", "patient" or
+        "exhaustive"; -P), wisdom_file where it keeps what it found (-W), and
+        pass_timestamps=True gives all rows of one pass the same time (-n).
+
+        bias_tee=True puts DC on the antenna connector (3.0 to 3.3 V, 50 mA at
+        most) to power an active antenna or a small amplifier, for as long as
+        the sweep runs. Only use it with equipment made for it: some
+        antennas are a short circuit for DC.
+        """
+        # GENERATOR yielding parsed rows (dicts). Validate the band edges with
+        # the same hard-range logic, snap gains. hackrf_sweep takes the range
+        # in MHz as f_min:f_max.
+        f_min_hz = self._check_hard_range("f_min", f_min_hz,
+                                          C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
+        f_max_hz = self._check_hard_range("f_max", f_max_hz,
+                                          C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
+        if f_min_hz >= f_max_hz:
+            raise HackRFValueError("f_min must be < f_max")
+        lna = self._snap_gain("lna_gain", lna, C.LNA_GAIN)
+        vga = self._snap_gain("vga_gain", vga, C.VGA_GAIN)
+        # -f per range, in the order given: hackrf_sweep counts a sweep each
+        # time it is back at the start of the first one.
+        ranges = [self._sweep_edges(f_min_hz, f_max_hz)]
+        for a, b in extra_ranges or ():
+            a = self._check_hard_range("f_min", a, C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
+            b = self._check_hard_range("f_max", b, C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
+            if a >= b:
+                raise HackRFValueError("f_min must be < f_max")
+            ranges.append(self._sweep_edges(a, b))
+        used = [(a * 1e6, b * 1e6) for a, b in ranges]
+        self._record_params(f_min=f_min_hz, f_max=f_max_hz, lna=lna, vga=vga,
+                            amp=amp, bias_tee=bool(bias_tee),
+                            bin_width=bin_width, mode="rx",
+                            **({"ranges": used} if extra_ranges else {}))
+        self.print_message(f"[*] mode: {self.mode}")
+        if extra_ranges:
+            if len(ranges) > C.SWEEP_MAX_RANGES:
+                raise HackRFValueError(
+                    f"hackrf_sweep takes at most {C.SWEEP_MAX_RANGES} ranges, "
+                    f"got {len(ranges)}")
+            # A segment that belongs to two ranges comes twice per sweep, and a
+            # repeated segment is what marks the next pass.
+            swept = sorted((a, self._swept_to(a, b)) for a, b in ranges)
+            for (a, b), (c, d) in zip(swept, swept[1:]):
+                if c < b:
+                    raise HackRFValueError(
+                        f"sweep ranges overlap: {a}:{b} and {c}:{d} MHz, as "
+                        f"hackrf_sweep extends them to a multiple of "
+                        f"{C.SWEEP_STEP_MHZ} MHz. Join them into one.")
+        argv: list[Any] = ["sweep"]
+        for a, b in ranges:
+            argv += ["-f", f"{a}:{b}"]
+        argv += ["-l", lna, "-g", vga,
+                "-a", 1 if amp else 0,
+                "-p", 1 if bias_tee else 0]      # always: see _rx_argv
         if bin_width is not None:
             argv += ["-w", int(bin_width)]
+        argv += self._sweep_options(fft_plan, wisdom_file, pass_timestamps,
+                                    print_cmd)
         if one_shot:
             argv += ["-1"]
         if num_sweeps is not None:
-            argv += ["-N", int(num_sweeps)]
+            argv += ["-N", self._check_count("num_sweeps", num_sweeps)]
 
         if print_cmd:
             self._run(argv, mode="blocking", print_cmd=True)
@@ -89,10 +193,10 @@ class SweepMixin(HostOps):
             #
             # NOTE on ordering: real hackrf_sweep does NOT emit frequency
             # segments low-to-high -- it interleaves them (observed: 88, 98,
-            # 93, 103 MHz for an 88:108 sweep). All rows of ONE sweep share a
-            # timestamp. Consumers that need a contiguous spectrum must group
-            # by timestamp and sort segments by hz_low; do NOT assume the rows
-            # arrive in frequency order.
+            # 93, 103 MHz for an 88:108 sweep), and stamps each row by itself.
+            # Consumers that need a contiguous spectrum should use
+            # iter_sweep_passes(), which starts a new pass when a segment
+            # repeats; neither row order nor the timestamp marks a pass.
             inner = self._run(argv, mode="stream", text=True)
             try:
                 for line in inner:
@@ -155,7 +259,10 @@ class SweepMixin(HostOps):
     @staticmethod
     def _stitch_pass(rows: list[dict[str, Any]]) -> dict[str, Any]:
         rows = sorted(rows, key=lambda r: int(r["hz_low"]))
-        bw = float(rows[0]["bin_width"])
+        # Not the printed bin_width: that is rounded to 0.01 Hz, which adds up
+        # to whole bins over a wide, fine sweep.
+        full = max(rows, key=lambda r: len(r["db"]))
+        bw = (int(full["hz_high"]) - int(full["hz_low"])) / len(full["db"])
         start = int(rows[0]["hz_low"])
         stop = max(int(r["hz_high"]) for r in rows)
         n = int(round((stop - start) / bw))
@@ -175,6 +282,7 @@ class SweepMixin(HostOps):
     def sweep_passes(self, f_min_hz: float, f_max_hz: float, *,
                      bin_width: float | None = None,
                      lna: int = 16, vga: int = 20, amp: bool = False,
+                     bias_tee: bool = False,
                      num_sweeps: int | None = None
                      ) -> Generator[dict[str, Any], None, None]:
         """Stream a sweep as whole passes: one stitched spectrum per pass.
@@ -184,10 +292,12 @@ class SweepMixin(HostOps):
         of interleaved segments. Same validation, snapping and child
         lifecycle as sweep(); break out of the loop (or close the generator)
         to stop hackrf_sweep. Edges snap outward to whole MHz, so "start" and
-        "stop" are the swept edges, not the requested ones.
+        "stop" are the swept edges, not the requested ones. bias_tee powers
+        the antenna connector while the sweep runs; read the note in sweep().
         """
         rows = self.sweep(f_min_hz, f_max_hz, bin_width=bin_width, lna=lna,
-                          vga=vga, amp=amp, num_sweeps=num_sweeps)
+                          vga=vga, amp=amp, bias_tee=bias_tee,
+                          num_sweeps=num_sweeps)
         assert rows is not None               # print_cmd is not offered here
 
         def _gen() -> Generator[dict[str, Any], None, None]:
@@ -201,13 +311,20 @@ class SweepMixin(HostOps):
                             span_hz: float = 2_000_000,
                             duration: float | None = None,
                             on_update: Callable[..., Any] | None = None,
+                            split_ranges: bool = False,
                             lna: int = 16, vga: int = 20,
-                            amp: bool = False) -> Any:
+                            amp: bool = False, bias_tee: bool = False) -> Any:
         """Track power over time at several frequencies via one sweep.
 
         Yields (or passes to on_update) {freq: dB} per sweep pass; the reading
         is the sweep bin covering the frequency (max of that bin +/-1), not a
         segment average. Power only -- use scan_frequencies for IQ.
+
+        split_ranges=True sweeps only the surroundings of each frequency
+        instead of everything from the lowest to the highest: many more updates
+        per second if they are far apart, no change if they are close.
+        examples/sweep_ranges_compare.py measures both on your board. bias_tee
+        powers the antenna connector meanwhile; read the note in sweep().
         """
         # Watch POWER over time at several frequencies, backed by hackrf_sweep's
         # fast internal hardware retuning. This is DELIBERATELY a different
@@ -224,8 +341,13 @@ class SweepMixin(HostOps):
         # Runs until `duration` seconds elapse, on_update returns False, or the
         # caller stops iterating (the underlying sweep is reaped on exit).
         import time as _time
-        lo = min(freqs_hz) - span_hz
-        hi = max(freqs_hz) + span_hz
+        if not len(freqs_hz):
+            raise HackRFValueError("monitor_frequencies needs a frequency")
+        for f in freqs_hz:
+            self._check_hard_range("frequency", f, C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
+        # the margin must not push a valid frequency's sweep out of range
+        lo = max(min(freqs_hz) - span_hz, min(C.FREQ_MIN_HZ, min(freqs_hz)))
+        hi = min(max(freqs_hz) + span_hz, max(C.FREQ_MAX_HZ, max(freqs_hz)))
         t0 = _time.time()
 
         def _nearest_power(rows_by_low: dict[int, Any], f: float) -> Any:
@@ -248,7 +370,13 @@ class SweepMixin(HostOps):
         from .._stream_ctx import StreamCtx
         results = []
         stopped = False
-        _rows = self.sweep(lo, hi, lna=lna, vga=vga, amp=amp)
+        extra: list[tuple[float, float]] | None = None
+        if split_ranges:
+            first, *rest = self._ranges_around(freqs_hz, span_hz)
+            lo, hi = (first[0] * 1e6, first[1] * 1e6)
+            extra = [(a * 1e6, b * 1e6) for a, b in rest]
+        _rows = self.sweep(lo, hi, lna=lna, vga=vga, amp=amp,
+                           bias_tee=bias_tee, extra_ranges=extra)
         assert _rows is not None          # print_cmd not passed -> real generator
         with StreamCtx(_rows) as gen:
             rows_by_low: dict[int, Any] = {}
@@ -289,13 +417,18 @@ class SweepMixin(HostOps):
     def sweep_to_file(self, f_min_hz: float, f_max_hz: float, out: str, *,
                       binary: bool = False, inverse_fft: bool = False,
                       bin_width: float | None = None, lna: int = 16,
-                      vga: int = 20, amp: bool = False, one_shot: bool = False,
+                      vga: int = 20, amp: bool = False, bias_tee: bool = False,
+                      one_shot: bool = False,
                       num_sweeps: int | None = None,
+                      fft_plan: str | None = None, wisdom_file: str | None = None,
+                      pass_timestamps: bool = False,
                       print_cmd: bool = False) -> str | None:
         """Run hackrf_sweep writing to a file (CSV, or -B/-I binary).
 
         binary=True (-B) and inverse_fft=True (-I) produce unparsed binary
-        passthrough; the library parses only the CSV text format.
+        passthrough; the library parses only the CSV text format. bias_tee
+        powers the antenna connector while the sweep runs; read the note in
+        sweep(). fft_plan, wisdom_file and pass_timestamps: see sweep().
         """
         # Write sweep output straight to a file instead of yielding parsed
         # rows. This is the home for hackrf_sweep's binary-output flags, which
@@ -310,20 +443,25 @@ class SweepMixin(HostOps):
         f_max_hz = self._check_hard_range("f_max", f_max_hz,
                                           C.FREQ_MIN_HZ, C.FREQ_MAX_HZ)
         if f_min_hz >= f_max_hz:
-            from ..exceptions import HackRFValueError
             raise HackRFValueError("f_min must be < f_max")
         lna = self._snap_gain("lna_gain", lna, C.LNA_GAIN)
         vga = self._snap_gain("vga_gain", vga, C.VGA_GAIN)
+        self._record_params(f_min=f_min_hz, f_max=f_max_hz, lna=lna, vga=vga,
+                            amp=amp, bias_tee=bool(bias_tee),
+                            bin_width=bin_width, mode="rx")
         lo = int(f_min_hz // 1_000_000)
         hi = -int(-f_max_hz // 1_000_000)      # ceil: never truncate the top
         argv = ["sweep", "-f", f"{lo}:{hi}", "-l", lna, "-g", vga,
-                "-a", 1 if amp else 0, "-r", out]
+                "-a", 1 if amp else 0,
+                "-p", 1 if bias_tee else 0, "-r", out]
         if bin_width is not None:
             argv += ["-w", int(bin_width)]
+        argv += self._sweep_options(fft_plan, wisdom_file, pass_timestamps,
+                                    print_cmd)
         if one_shot:
             argv += ["-1"]
         if num_sweeps is not None:
-            argv += ["-N", int(num_sweeps)]
+            argv += ["-N", self._check_count("num_sweeps", num_sweeps)]
         if inverse_fft:
             argv += ["-I"]          # binary inverse FFT (binary output mode)
         elif binary:

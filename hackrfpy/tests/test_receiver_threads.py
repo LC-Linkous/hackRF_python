@@ -212,7 +212,7 @@ def test_a_second_stop_finishes_an_interrupted_one(stub_device, children, monkey
         m.setattr(core, "_interrupt", ctrl_c)
         with pytest.raises(KeyboardInterrupt):
             rx.stop()
-    assert rx.is_alive() and rx in core._LIVE            # honest, and backstopped
+    assert children[0].poll() is not None                # killed, not left behind
     _stop(rx, 6)
     assert children[0].poll() is not None and rx not in core._LIVE
 

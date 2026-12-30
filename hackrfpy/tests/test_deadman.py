@@ -128,6 +128,33 @@ def test_hard_killed_parent_cannot_orphan_child(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "darwin",
                     reason="no OS dead-man primitive on macOS")
+@pytest.mark.parametrize("how", ["duration=60", "repeat=True, max_duration=60",
+                                 "num_samples=10**9"])
+def test_every_transmit_dies_with_its_parent(tmp_path, how):
+    # these wait inside transmit(), so there is no handle to protect: the child
+    # has to be protected by itself
+    marker, pidfile = str(tmp_path / "sig"), tmp_path / "pid"
+    _write_stub(str(tmp_path), "hackrf_transfer", idle=True, marker=marker,
+                pid_file=str(pidfile))
+    (tmp_path / "tx.iq").write_bytes(bytes(64))
+    code = (f"import sys; sys.path.insert(0, {_SRC!r})\n"
+            "from hackrfpy import HackRF\n"
+            f"h = HackRF(tools_dir={str(tmp_path)!r}); h.restore_mode('tx')\n"
+            f"h.transmit(100e6, 8e6, {str(tmp_path / 'tx.iq')!r}, {how})\n")
+    parent = subprocess.Popen([sys.executable, "-c", code])
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not (
+            pidfile.exists() and pidfile.read_text().endswith("\n")):
+        time.sleep(0.05)
+    child = int(pidfile.read_text())
+    assert _pid_alive(child)
+    parent.kill()
+    parent.wait(timeout=10)
+    assert _wait_dead(child), "still transmitting after its parent was killed"
+
+
+@pytest.mark.skipif(sys.platform == "darwin",
+                    reason="no OS dead-man primitive on macOS")
 def test_rx_opt_out_is_not_deadman_protected(tmp_path):
     # backstop_rx=False is the documented fire-and-forget escape hatch; the
     # dead-man honors the same gate, so an opted-out RX child SURVIVES its

@@ -13,6 +13,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -214,8 +215,14 @@ def _fake_board(stub_device, short=False):
 
 
 def _hrf_check(tools_dir, tmp_path, *args):
-    rc = _load("hrf_check").main(["--tools-dir", tools_dir, "--out", str(tmp_path / "out"),
-                                  "--rate", "2", *args])
+    mod = _load("hrf_check")
+    # leave out what was already running, e.g. hackrf-web or another test run
+    real = mod.system_hackrf_processes
+    before = {re.findall(r"\d+", p)[0] for p in real() or []}
+    mod.system_hackrf_processes = lambda: [
+        p for p in real() or [] if re.findall(r"\d+", p)[0] not in before]
+    rc = mod.main(["--tools-dir", tools_dir, "--out", str(tmp_path / "out"),
+                   "--rate", "2", *args])
     folder = next(p for p in (tmp_path / "out").iterdir() if p.is_dir())
     report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
     return rc, {c["id"]: c for c in report["checks"]}, folder
@@ -299,3 +306,12 @@ def test_burst_detector_tells_a_burst_from_noise():
     for name in ("ism433", "ism915"):
         assert mod._burst_ratio_db(load_iq(
             os.path.join(SAMPLE_DATA, f"{name}_2Msps.iq"))) < mod.BURST_DB
+
+
+def test_diagnostics_redacts_names_before_escaping():
+    # json.dumps writes the accent as \\u00e9; redacting afterwards missed it
+    mod = _load("hackrfpy_diagnostics")
+    s = mod.Session.__new__(mod.Session)
+    s.red = mod.Redactor(False)
+    s.red.subs = [(re.compile("José"), "USER")]
+    assert "Jos" not in json.dumps(s.scrub({"p": ["/home/José/x.py"], "José": 1}))
